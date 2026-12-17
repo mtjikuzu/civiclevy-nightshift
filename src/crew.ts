@@ -2,13 +2,21 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { loadBacklogFiles } from "./backlog.js";
 import { buildItem, writeTaskFile } from "./build.js";
-import { computeClockOut, formatNightDate, type Clock, type Sleeper } from "./clock.js";
+import { computeClockOut, formatCatIso, formatNightDate, type Clock, type Sleeper } from "./clock.js";
 import type { CommandRunner } from "./command.js";
 import { decideGate, type GateDecision } from "./gate.js";
 import { buildLedgerFromNights, eventsSpendUsd, isItemFailureEvent, itemSpendUsd, readAllEvents } from "./ledger.js";
 import { NightLog, type NightLogEntry } from "./night-log.js";
 import type { AgentProviderFactory } from "./omega-agent.js";
 import { planItem, type PlanDependencies } from "./plan.js";
+import {
+  buildPostShipFixPrompt,
+  MAX_POST_SHIP_FIX_ROUNDS,
+  PR_CHECK_POLL_INTERVAL_MS,
+  PR_CHECK_TIMEOUT_MS,
+  waitForPrGate,
+  type PrGateState
+} from "./post-ship.js";
 import { pickItem } from "./pick.js";
 import { runPatrol } from "./patrol.js";
 import { runReportSummary, writeReportFiles, type ReportAgentRunner } from "./report.js";
@@ -169,7 +177,7 @@ async function createCrewRuntime(
   };
   runtime.backlog = await resolveBacklog(deps, deps.paths);
   runtime.save = async (next: Checkpoint): Promise<Checkpoint> => {
-    const updated: Checkpoint = { ...next, updatedAt: deps.clock.now().toISOString() };
+    const updated: Checkpoint = { ...next, updatedAt: formatCatIso(deps.clock.now()) };
     runtime.checkpoint = updated;
     await writeCheckpoint(deps.paths.stateFile, updated);
     return updated;
@@ -440,7 +448,7 @@ async function recordSessionBeforeLaunch(
       step: "build",
       taskFile,
       resultFile,
-      buildStartedAt: runtime.clock.now().toISOString()
+      buildStartedAt: formatCatIso(runtime.clock.now())
     });
     return { active: next, sessionId: existingId, alreadyLaunched: true };
   }
@@ -453,7 +461,7 @@ async function recordSessionBeforeLaunch(
     resultFile,
     sessionId,
     buildLaunched: true,
-    buildStartedAt: runtime.clock.now().toISOString()
+    buildStartedAt: formatCatIso(runtime.clock.now())
   });
   await runtime.log.append({
     step: "build",
@@ -536,7 +544,7 @@ async function buildStep(runtime: CrewRuntime, current: Checkpoint): Promise<voi
   if (launch.alreadyLaunched && launch.active.retryPromptFile) {
     promptFile = launch.active.retryPromptFile;
   }
-  const startedAt = new Date(launch.active.buildStartedAt ?? runtime.clock.now().toISOString());
+  const startedAt = launch.active.buildStartedAt !== undefined ? new Date(launch.active.buildStartedAt) : runtime.clock.now();
   let build = await buildItem({
     runner: runtime.deps.tirionRunner,
     worktreePath: worktree.worktreePath,
@@ -767,6 +775,189 @@ async function logShipFailed(
   });
 }
 
+function gateIsRed(state: PrGateState): boolean {
+  return state.ciStatus === "red" || (state.sonarGate !== null && state.sonarGate !== "OK");
+}
+
+function fixTrigger(state: PrGateState): string {
+  const ciRed = state.ciStatus === "red";
+  const gateRed = state.sonarGate !== null && state.sonarGate !== "OK";
+  if (ciRed && gateRed) return "ci_and_sonar";
+  if (ciRed) return "ci_checks";
+  return "sonar_gate";
+}
+
+function checksForLog(state: PrGateState): { name: string; state: string; bucket: string; description: string }[] {
+  return state.failedChecks.map((check) => ({
+    name: check.name,
+    state: check.state,
+    bucket: check.bucket,
+    description: check.description
+  }));
+}
+
+function commandFailure(result: { stderr: string; stdout: string; exitCode: number }): string {
+  return (result.stderr || result.stdout || `exit code ${result.exitCode}`).trim().slice(0, 500);
+}
+
+interface FixPushResult {
+  result: "pushed" | "no_changes" | "push_failed" | "build_failed";
+  error?: string;
+}
+
+async function commitAndPushFix(
+  runtime: CrewRuntime,
+  worktreePath: string,
+  branch: string,
+  itemId: string,
+  prNumber: number,
+  round: number
+): Promise<FixPushResult> {
+  const timeoutMs = runtime.config.timeouts.commandSeconds * 1000;
+  const status = await runtime.deps.runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "status", "--porcelain"],
+    timeoutMs
+  });
+  if (status.exitCode !== 0) {
+    return { result: "push_failed", error: `git status failed: ${commandFailure(status)}` };
+  }
+  if (status.stdout.trim() === "") return { result: "no_changes" };
+  const add = await runtime.deps.runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "add", "-A"],
+    timeoutMs
+  });
+  if (add.exitCode !== 0) {
+    return { result: "push_failed", error: `git add failed: ${commandFailure(add)}` };
+  }
+  const commit = await runtime.deps.runner.run({
+    command: "git",
+    args: [
+      "-C",
+      worktreePath,
+      "commit",
+      "-m",
+      `Fix PR #${prNumber} checks and Sonar findings for ${itemId} (round ${round})`
+    ],
+    timeoutMs
+  });
+  if (commit.exitCode !== 0) {
+    return { result: "push_failed", error: `git commit failed: ${commandFailure(commit)}` };
+  }
+  const push = await runtime.deps.runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "push", "-u", "origin", branch],
+    timeoutMs
+  });
+  if (push.exitCode !== 0) {
+    return { result: "push_failed", error: `git push failed: ${commandFailure(push)}` };
+  }
+  return { result: "pushed" };
+}
+
+async function runPostShipChecks(
+  runtime: CrewRuntime,
+  current: Checkpoint,
+  item: Item,
+  prNumber: number,
+  worktreePath: string,
+  branch: string,
+  sessionId: string
+): Promise<void> {
+  const poll = (): Promise<PrGateState> =>
+    waitForPrGate({
+      runner: runtime.deps.runner,
+      sonar: runtime.deps.sonar,
+      prNumber,
+      worktreePath,
+      timeoutMs: PR_CHECK_TIMEOUT_MS,
+      pollIntervalMs: PR_CHECK_POLL_INTERVAL_MS,
+      commandTimeoutMs: runtime.config.timeouts.commandSeconds * 1000,
+      clock: runtime.clock,
+      sleeper: runtime.deps.sleeper
+    });
+  const started = runtime.clock.now();
+  let state = await poll();
+  let rounds = 0;
+  for (let round = 1; round <= MAX_POST_SHIP_FIX_ROUNDS && gateIsRed(state); round += 1) {
+    rounds = round;
+    const before = state;
+    const promptFile = join(runtime.runDir, "tasks", `${item.id}-fix-${round}.md`);
+    const resultFile = join(runtime.runDir, "results", `${item.id}-fix-${round}.json`);
+    await writeTaskFile(
+      promptFile,
+      buildPostShipFixPrompt({
+        item,
+        prNumber,
+        round,
+        ciStatus: before.ciStatus,
+        failedChecks: before.failedChecks,
+        sonarGate: before.sonarGate,
+        failingConditions: before.failingConditions,
+        sonarIssues: before.sonarIssues
+      })
+    );
+    const fixStarted = runtime.clock.now();
+    const build = await buildItem({
+      runner: runtime.deps.tirionRunner,
+      worktreePath,
+      sessionId,
+      resume: true,
+      timeoutSeconds: runtime.config.timeouts.tirionSeconds,
+      maxModelRequests: runtime.config.tirionMaxModelRequests,
+      resultFile,
+      taskFile: promptFile,
+      promptFile,
+      env: runtime.deps.env,
+      clock: runtime.clock,
+      startedAt: fixStarted,
+      redactor: runtime.deps.redactor
+    });
+    const push: FixPushResult =
+      build.status === "succeeded"
+        ? await commitAndPushFix(runtime, worktreePath, branch, item.id, prNumber, round)
+        : { result: "build_failed", error: buildFailureReason(build) ?? "fix build failed" };
+    const durationMs = Math.max(0, runtime.clock.now().getTime() - fixStarted.getTime());
+    state = await poll();
+    const event: NightLogEntry = {
+      step: "ship",
+      item: item.id,
+      outcome: "fix_round",
+      round,
+      prNumber,
+      trigger: fixTrigger(before),
+      result: push.result,
+      pushed: push.result === "pushed",
+      buildStatus: build.status,
+      buildExitClassification: build.exitClassification,
+      costKnown: build.costKnown,
+      durationMs,
+      failedChecks: checksForLog(before),
+      failingConditions: before.failingConditions,
+      sonarIssueKeys: before.sonarIssues.map((issue) => issue.key),
+      ciStatus: state.ciStatus,
+      sonarGate: state.sonarGate,
+      timedOut: state.timedOut
+    };
+    if (build.costKnown) event.costUsd = build.costUsd;
+    if (push.error !== undefined) event.reason = push.error;
+    await runtime.log.append(event);
+  }
+  await runtime.log.append({
+    step: "ship",
+    item: item.id,
+    outcome: "final_gate",
+    prNumber,
+    ciStatus: state.ciStatus,
+    sonarGate: state.sonarGate,
+    failedChecks: checksForLog(state),
+    rounds,
+    timedOut: state.timedOut,
+    durationMs: Math.max(0, runtime.clock.now().getTime() - started.getTime())
+  });
+}
+
 async function shipStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
   if (!validShipCheckpoint(current)) throw new Error("checkpoint step ship is incomplete");
   const { item, verify, buildResult, sessionId, worktreePath, branch } = current;
@@ -792,6 +983,9 @@ async function shipStep(runtime: CrewRuntime, current: Checkpoint): Promise<void
   const durationMs = Math.max(0, runtime.clock.now().getTime() - shipStarted.getTime());
   if (ship.shipped) {
     await logShipShipped(runtime, current, item, ship, durationMs, itemCostUsd, itemCostKnown);
+    if (ship.prNumber !== null) {
+      await runPostShipChecks(runtime, current, item, ship.prNumber, worktreePath, branch, sessionId);
+    }
   } else {
     await logShipFailed(runtime, item, ship, durationMs);
   }
@@ -826,7 +1020,7 @@ async function patrolStep(runtime: CrewRuntime, current: Checkpoint): Promise<vo
   await runtime.save({
     ...current,
     step: "patrol",
-    patrolRanAt: runtime.clock.now().toISOString()
+    patrolRanAt: formatCatIso(runtime.clock.now())
   });
   const remainingMs = runtime.clockOut.getTime() - runtime.clock.now().getTime();
   if (remainingMs > 0) {
@@ -890,7 +1084,7 @@ export async function runCrewNight(deps: CrewDependencies, options: RunCrewOptio
     isAlive: deps.isAlive
   });
   try {
-    const initial = await loadInitialCheckpoint(paths, night, startedNow.toISOString());
+    const initial = await loadInitialCheckpoint(paths, night, formatCatIso(startedNow));
     const runtime = await createCrewRuntime(deps, night, runDir, clockOut, initial);
     return await runRuntimeLoop(runtime);
   } finally {

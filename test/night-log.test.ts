@@ -18,7 +18,7 @@ describe("night log", () => {
         outcome: "failed",
         excerpt: "upstream said supersecretvalue and sk-abcdefghijklmnop"
       });
-      expect(event.ts).toBe("2025-05-01T22:00:00.000Z");
+      expect(event.ts).toBe("2025-05-02T00:00:00.000+02:00");
       expect(event.step).toBe("build");
       expect(event.item).toBe("R6d");
       expect(event.outcome).toBe("failed");

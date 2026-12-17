@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { Clock } from "./clock.js";
+import { formatCatIso, type Clock } from "./clock.js";
 import { parseEventsJsonl } from "./ledger.js";
 import type { Redactor } from "./redact.js";
 import type { NightEvent } from "./types.js";
@@ -26,7 +26,7 @@ export class NightLog {
   async append(entry: NightLogEntry): Promise<NightEvent> {
     const { step, item, outcome, ...rest } = entry;
     const raw: NightEvent = {
-      ts: this.clock.now().toISOString(),
+      ts: formatCatIso(this.clock.now()),
       step,
       item,
       outcome,

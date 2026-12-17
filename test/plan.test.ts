@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseBacklog } from "../src/backlog.js";
-import { planItem } from "../src/plan.js";
+import { PLAN_MAX_OUTPUT_TOKENS, planItem } from "../src/plan.js";
 import { buildRetryPrompt, deterministicTaskPrompt } from "../src/task-template.js";
 import type { BacklogItem, CrewConfig } from "../src/types.js";
 import { readFixture, scriptedBudgetModel } from "./helpers.js";
@@ -150,6 +150,7 @@ describe("plan step", () => {
         expect(input.input).toContain("Backlog item R6d");
         expect(input.input).toContain("- Given an approved address");
         expect(input.maxRunUsd).toBe(0.25);
+        expect(input.maxOutputTokens).toBe(PLAN_MAX_OUTPUT_TOKENS);
         return { content: "  MODEL TASK  ", costUsd: 0.01 };
       }
     });
@@ -182,6 +183,78 @@ describe("plan step", () => {
     expect(result.task).toBe("PLANNED TASK FROM OMEGA");
     expect(result.costUsd).toBeGreaterThan(0);
     expect(provider.calls).toBe(1);
+  });
+
+  it("retries once with a shorter-plan request when the plan is truncated", async () => {
+    const r6d = (await fixtureItems()).find((item) => item.id === "R6d")!;
+    const inputs: string[] = [];
+    const result = await planItem({
+      item: r6d,
+      config,
+      env: { DEEPSEEK_API_KEY: "sk-test" },
+      worktreePath: "/wt/r6d",
+      branch: "night/r6d",
+      productRepo: config.productRepo,
+      providerFactory: () => scriptedBudgetModel([{ content: "x" }]),
+      agentRunner: async (input) => {
+        inputs.push(input.input);
+        expect(input.maxOutputTokens).toBe(PLAN_MAX_OUTPUT_TOKENS);
+        if (inputs.length === 1) return { content: "PARTIAL PLAN", costUsd: 0.02, truncated: true };
+        return { content: "SHORT PLAN", costUsd: 0.03 };
+      }
+    });
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1]).toContain("shorter, complete Tirion task prompt");
+    expect(result).toEqual({ task: "SHORT PLAN", source: "agent", costUsd: 0.05 });
+  });
+
+  it("falls back to the template when the retried plan is also truncated", async () => {
+    const r6d = (await fixtureItems()).find((item) => item.id === "R6d")!;
+    let calls = 0;
+    const result = await planItem({
+      item: r6d,
+      config,
+      env: { DEEPSEEK_API_KEY: "sk-test" },
+      worktreePath: "/wt/r6d",
+      branch: "night/r6d",
+      productRepo: config.productRepo,
+      providerFactory: () => scriptedBudgetModel([{ content: "x" }]),
+      agentRunner: async () => {
+        calls += 1;
+        return { content: "PARTIAL", costUsd: 0.02, truncated: true };
+      }
+    });
+    expect(calls).toBe(2);
+    expect(result.source).toBe("template");
+    expect(result.costUsd).toBe(0.04);
+    expect(result.note).toBe("plan agent output was truncated");
+    expect(result.task).toContain("## Task: build backlog R6d");
+  });
+
+  it("detects a real Omega output-limit stop and retries with a shorter request", async () => {
+    const r6d = (await fixtureItems()).find((item) => item.id === "R6d")!;
+    const provider = scriptedBudgetModel([
+      {
+        content: "PARTIAL PLAN",
+        raw: { choices: [{ finish_reason: "length" }] },
+        usage: { inputTokens: 100, outputTokens: 20 }
+      },
+      { content: "SHORTER PLAN", usage: { inputTokens: 100, outputTokens: 20 } }
+    ]);
+    const result = await planItem({
+      item: r6d,
+      config,
+      env: { DEEPSEEK_API_KEY: "sk-test" },
+      worktreePath: "/wt/r6d",
+      branch: "night/r6d",
+      productRepo: config.productRepo,
+      providerFactory: () => provider
+    });
+    expect(result.source).toBe("agent");
+    expect(result.task).toBe("SHORTER PLAN");
+    expect(provider.calls).toBe(2);
+    expect(provider.requests[0]?.maxOutputTokens).toBe(PLAN_MAX_OUTPUT_TOKENS);
+    expect(provider.requests[1]?.messages.some((message) => JSON.stringify(message.content).includes("shorter"))).toBe(true);
   });
 
   it("falls back when the agent returns empty content or throws", async () => {

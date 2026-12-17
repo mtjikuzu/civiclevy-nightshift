@@ -6,6 +6,7 @@ import { formatNightDate } from "../src/clock.js";
 import { createCrewPaths, createCrewRedactor, runCrewNight, type CrewDependencies } from "../src/crew.js";
 import type { PlanDependencies } from "../src/plan.js";
 import type { ReportAgentRunner } from "../src/report.js";
+import type { SonarService } from "../src/sonar.js";
 import { PidLockError, readCheckpoint, writeCheckpoint } from "../src/state.js";
 import type { BacklogItem, Checkpoint, CrewConfig, NightEvent } from "../src/types.js";
 import { FakeClock, FakeSleeper, fail, ok, runnerFrom, withTempDir, type RecordingRunner } from "./helpers.js";
@@ -180,6 +181,11 @@ async function createHarness(dir: string, options: HarnessOptions = {}): Promise
           ? fail("create failed")
           : ok("https://github.com/mtjikuzu/civiclevy/pull/77\n");
       }
+      if (args[1] === "checks") {
+        return ok(
+          JSON.stringify([{ name: "ci", state: "SUCCESS", bucket: "pass", description: "", link: "" }])
+        );
+      }
     }
     return fail(`unexpected ${request.command} ${args.join(" ")}`);
   });
@@ -277,6 +283,8 @@ describe("crew integration", () => {
       const events = await readEvents(h.runDir);
       for (const event of events) {
         expect(event.ts).toBeTypeOf("string");
+        expect(event.ts.endsWith("+02:00")).toBe(true);
+        expect(event.ts.endsWith("Z")).toBe(false);
         expect(event.step).toBeTypeOf("string");
         expect("item" in event).toBe(true);
         expect(event.outcome).toBeTypeOf("string");
@@ -340,6 +348,8 @@ describe("crew integration", () => {
       expect(markdown).toContain("Quiet night, nothing failed.");
       expect(html).toContain("Total: $1.1500");
       expect(html).toContain("Quiet night, nothing failed.");
+      expect(markdown).toContain("+02:00");
+      expect(markdown).not.toContain("2025-05-01T22:00:00.000Z");
 
       const cp = await readCheckpoint(h.deps.paths.stateFile);
       expect(cp).toMatchObject({
@@ -717,6 +727,265 @@ describe("crew integration", () => {
       const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
       expect(markdown).toContain("| R6d | $3.1000 |");
       expect(markdown).toContain("Total: $3.1000");
+    });
+  });
+
+  it("includes build cost in the nightly budget check once the result file is read", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        items: [r6dItem, r7aItem],
+        configOverrides: {
+          budgets: { nightlyUsd: 1.5, planRunUsd: 0.25, reportRunUsd: 0.25 }
+        },
+        reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
+        tirionImpl: async (_request, resultFile) => {
+          // No mkdir here: buildItem must create the results directory itself.
+          await writeFile(
+            resultFile,
+            JSON.stringify({
+              usage: { turn: { estimated_usd_micros: 2_000_000 } },
+              exit_classification: "completed",
+              tools: { calls: 1 },
+              final_text: "Done."
+            }),
+            "utf8"
+          );
+          return ok();
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "succeeded");
+      expect(buildEvent).toMatchObject({ item: "R6d", costKnown: true, costUsd: 2 });
+      expect(events.some((event) => event.item === "R7a" && event.step === "plan")).toBe(false);
+      expect(events.find((event) => event.step === "pick" && event.outcome === "spend_cap")).toMatchObject({
+        spendUsd: 2.1,
+        capUsd: 1.5
+      });
+      expect(h.tirionRequests).toHaveLength(1);
+    });
+  });
+
+  it("runs a post-ship fix round when CI checks and the Sonar gate are red, then records the green gate", async () => {
+    await withTempDir(async (dir) => {
+      let fixed = false;
+      let checkCalls = 0;
+      const fixRoundCost = 500_000;
+      const h = await createHarness(dir, {
+        reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
+        extraRunner: (request) => {
+          const args = request.args ?? [];
+          if (request.command === "gh" && args[0] === "pr" && args[1] === "checks") {
+            checkCalls += 1;
+            return checkCalls === 1
+              ? ok(
+                  JSON.stringify([
+                    {
+                      name: "ci",
+                      state: "FAILURE",
+                      bucket: "fail",
+                      description: "tests failed",
+                      link: "https://ci/1"
+                    }
+                  ])
+                )
+              : ok(JSON.stringify([{ name: "ci", state: "SUCCESS", bucket: "pass" }]));
+          }
+          return undefined;
+        },
+        tirionImpl: async (request, resultFile) => {
+          const args = request.args ?? [];
+          const promptIndex = args.indexOf("--prompt");
+          const prompt = promptIndex >= 0 ? (args[promptIndex + 1] ?? "") : "";
+          const isFix = prompt.includes("-fix-");
+          if (isFix) fixed = true;
+          await writeFile(
+            resultFile,
+            JSON.stringify({
+              usage: { turn: { estimated_usd_micros: isFix ? fixRoundCost : 1_000_000 } },
+              exit_classification: "completed",
+              tools: { calls: 1 },
+              final_text: "Done."
+            }),
+            "utf8"
+          );
+          return ok();
+        }
+      });
+      h.deps.sonar = {
+        async qualityGate() {
+          return fixed ? "OK" : "ERROR";
+        },
+        async openIssues() {
+          return { available: true, count: 0, issues: [] };
+        },
+        async qualityGateDetails() {
+          return {
+            status: "ERROR",
+            conditions: [
+              {
+                metricKey: "new_coverage",
+                status: "ERROR",
+                actualValue: "70",
+                comparator: "LT",
+                errorThreshold: "80"
+              }
+            ]
+          };
+        },
+        async pullRequestIssues() {
+          return {
+            available: true,
+            count: 1,
+            issues: [{ key: "sonar-1", message: "Reduce duplication", severity: "MAJOR" }]
+          };
+        }
+      } satisfies SonarService;
+
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(h.tirionRequests).toHaveLength(2);
+      const fixRequest = h.tirionRequests[1];
+      expect(fixRequest?.args).toContain("--resume");
+      expect(fixRequest?.args).toContain("--resume-existing");
+      expect(fixRequest?.args).toContain("sess-1");
+      expect(fixRequest?.args?.[(fixRequest.args?.indexOf("--prompt") ?? 0) + 1]).toContain("R6d-fix-1.md");
+
+      const fixPrompt = await readFile(join(h.runDir, "tasks", "R6d-fix-1.md"), "utf8");
+      expect(fixPrompt).toContain("ci: FAILURE — tests failed — https://ci/1");
+      expect(fixPrompt).toContain("new_coverage: ERROR (actual 70 LT threshold 80)");
+      expect(fixPrompt).toContain("- [MAJOR] Reduce duplication (sonar-1)");
+      expect(fixPrompt).toContain("Never change the quality gate, SonarQube settings or project configuration");
+
+      const pushes = h.runner.requests.filter(
+        (request) => request.command === "git" && (request.args ?? []).includes("push")
+      );
+      expect(pushes).toHaveLength(2);
+      const fixCommit = h.runner.requests.find(
+        (request) =>
+          request.command === "git" &&
+          (request.args ?? []).includes("commit") &&
+          (request.args ?? []).some((arg) => arg.includes("round 1"))
+      );
+      expect(fixCommit?.args).toContain("Fix PR #77 checks and Sonar findings for R6d (round 1)");
+
+      const events = await readEvents(h.runDir);
+      const fixEvent = events.find((event) => event.step === "ship" && event.outcome === "fix_round");
+      expect(fixEvent).toMatchObject({
+        item: "R6d",
+        round: 1,
+        prNumber: 77,
+        trigger: "ci_and_sonar",
+        result: "pushed",
+        pushed: true,
+        buildStatus: "succeeded",
+        costKnown: true,
+        costUsd: 0.5,
+        ciStatus: "green",
+        sonarGate: "OK",
+        timedOut: false
+      });
+      const finalGate = events.find((event) => event.step === "ship" && event.outcome === "final_gate");
+      expect(finalGate).toMatchObject({
+        item: "R6d",
+        prNumber: 77,
+        ciStatus: "green",
+        sonarGate: "OK",
+        rounds: 1,
+        timedOut: false
+      });
+
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("## Post-ship checks");
+      expect(markdown).toContain(
+        "- R6d fix round 1: ci_and_sonar -> pushed — cost: $0.5000 — failing checks: ci: FAILURE (tests failed)"
+      );
+      expect(markdown).toContain("- R6d final gate: CI green; SonarQube OK; fix rounds 1");
+      expect(markdown).toContain("| R6d | $1.6000 |");
+      expect(markdown).toContain("Total: $1.6000");
+      expect(markdown).toContain("SonarQube: OK");
+      const html = await readFile(join(h.runDir, "report.html"), "utf8");
+      expect(html).toContain("<h2>Post-ship checks</h2>");
+      expect(html).toContain("R6d final gate: CI green; SonarQube OK; fix rounds 1");
+    });
+  });
+
+  it("runs at most two post-ship fix rounds and reports a PR that stays red", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
+        extraRunner: (request) => {
+          const args = request.args ?? [];
+          if (request.command === "gh" && args[0] === "pr" && args[1] === "checks") {
+            return ok(
+              JSON.stringify([
+                { name: "ci", state: "FAILURE", bucket: "fail", description: "tests failed", link: "" }
+              ])
+            );
+          }
+          return undefined;
+        },
+        tirionImpl: async (request, resultFile) => {
+          const args = request.args ?? [];
+          const promptIndex = args.indexOf("--prompt");
+          const isFix = promptIndex >= 0 && (args[promptIndex + 1] ?? "").includes("-fix-");
+          await writeFile(
+            resultFile,
+            JSON.stringify({
+              usage: { turn: { estimated_usd_micros: isFix ? 300_000 : 1_000_000 } },
+              exit_classification: "completed",
+              tools: { calls: 1 },
+              final_text: "Done."
+            }),
+            "utf8"
+          );
+          return ok();
+        }
+      });
+      h.deps.sonar = {
+        async qualityGate() {
+          return "ERROR";
+        },
+        async openIssues() {
+          return { available: true, count: 0, issues: [] };
+        },
+        async qualityGateDetails() {
+          return {
+            status: "ERROR",
+            conditions: [
+              {
+                metricKey: "duplications",
+                status: "ERROR",
+                actualValue: "5",
+                comparator: null,
+                errorThreshold: "3"
+              }
+            ]
+          };
+        }
+      };
+
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(h.tirionRequests).toHaveLength(3);
+      const events = await readEvents(h.runDir);
+      const rounds = events.filter((event) => event.step === "ship" && event.outcome === "fix_round");
+      expect(rounds).toHaveLength(2);
+      expect(rounds.map((event) => event.round)).toEqual([1, 2]);
+      expect(rounds[0]).toMatchObject({ trigger: "ci_and_sonar", result: "pushed", pushed: true });
+      const finalGate = events.find((event) => event.step === "ship" && event.outcome === "final_gate");
+      expect(finalGate).toMatchObject({
+        ciStatus: "red",
+        sonarGate: "ERROR",
+        rounds: 2,
+        timedOut: false
+      });
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("- R6d fix round 2: ci_and_sonar -> pushed — cost: $0.3000");
+      expect(markdown).toContain("- R6d final gate: CI red; SonarQube ERROR; fix rounds 2 — failing checks: ci: FAILURE (tests failed)");
+      expect(markdown).toContain("CI checks for R6d are still red after 2 fix round(s): ci: FAILURE (tests failed)");
+      expect(markdown).toContain("SonarQube gate for R6d is ERROR");
     });
   });
 

@@ -36,6 +36,38 @@ describe("omega agent helpers", () => {
     expect(provider.calls).toBe(1);
   });
 
+  it("raises max output tokens and reports a provider output-limit stop as truncated", async () => {
+    const truncatedProvider = scriptedBudgetModel([
+      {
+        content: "partial plan",
+        raw: { choices: [{ finish_reason: "length" }] },
+        usage: { inputTokens: 100, outputTokens: 50 }
+      }
+    ]);
+    const truncated = await runOmegaAgentTask({
+      name: "Planner",
+      instructions: "Plan",
+      input: "do it",
+      provider: truncatedProvider,
+      maxRunUsd: 1,
+      maxOutputTokens: 8_192
+    });
+    expect(truncated.truncated).toBe(true);
+    expect(truncated.content).toBe("partial plan");
+    expect(truncatedProvider.requests[0]?.maxOutputTokens).toBe(8_192);
+
+    const completeProvider = scriptedBudgetModel([{ content: "complete plan" }]);
+    const complete = await runOmegaAgentTask({
+      name: "Planner",
+      instructions: "Plan",
+      input: "do it",
+      provider: completeProvider,
+      maxRunUsd: 1
+    });
+    expect(complete.truncated).toBeUndefined();
+    expect(complete.content).toBe("complete plan");
+  });
+
   it("surfaces provider failures", async () => {
     const provider = scriptedBudgetModel([new Error("boom")]);
     await expect(

@@ -15,6 +15,34 @@ export const systemSleeper: Sleeper = {
     })
 };
 
+export const CAT_TIMEZONE = "Africa/Maputo";
+export const CAT_OFFSET_MINUTES = 120;
+export const CAT_OFFSET = "+02:00";
+
+function pad(value: number, width = 2): string {
+  return String(value).padStart(width, "0");
+}
+
+/** Formats a date as ISO 8601 in CAT (Africa/Maputo, UTC+2) with the +02:00 offset. */
+export function formatCatIso(date: Date): string {
+  const shifted = new Date(date.getTime() + CAT_OFFSET_MINUTES * 60_000);
+  const year = pad(shifted.getUTCFullYear(), 4);
+  const month = pad(shifted.getUTCMonth() + 1);
+  const day = pad(shifted.getUTCDate());
+  const hours = pad(shifted.getUTCHours());
+  const minutes = pad(shifted.getUTCMinutes());
+  const seconds = pad(shifted.getUTCSeconds());
+  const millis = pad(shifted.getUTCMilliseconds(), 3);
+  return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}.${millis}${CAT_OFFSET}`;
+}
+
+/** Rewrites any parseable timestamp in CAT (+02:00), leaving unparseable text unchanged. */
+export function catIsoFromTimestamp(timestamp: string): string {
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime())) return timestamp;
+  return formatCatIso(parsed);
+}
+
 export function formatNightDate(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
