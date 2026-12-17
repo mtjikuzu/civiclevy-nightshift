@@ -16,7 +16,22 @@
     "R5b",
     "R6a",
     "R6b",
-    "R6c"
+    "R6c",
+    "R6d",
+    "R7a",
+    "R7b",
+    "R7c",
+    "R7d",
+    "R8a",
+    "R8b",
+    "R9a",
+    "R9b",
+    "R9c",
+    "R10a",
+    "R10b",
+    "R10c",
+    "R11a",
+    "R11b"
   ],
   "models": {
     "plan": "deepseek-v4-flash",
