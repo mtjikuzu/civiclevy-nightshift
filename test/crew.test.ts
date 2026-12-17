@@ -40,6 +40,17 @@ const r7aItem: BacklogItem = {
   order: 1
 };
 
+const r10cItem: BacklogItem = {
+  id: "R10c",
+  title: "Convert without duplication",
+  source: "build-pack",
+  estimateMinutes: 30,
+  dependencies: ["R6d"],
+  description: "Convert a verified pass into a permanent party.",
+  cases: ["Given a verified pass, when it is converted, then one party exists."],
+  order: 2
+};
+
 interface HarnessOptions {
   items?: BacklogItem[];
   configOverrides?: Partial<CrewConfig>;
@@ -121,7 +132,8 @@ async function createHarness(dir: string, options: HarnessOptions = {}): Promise
         resultFile,
         JSON.stringify({
           usage: { turn: { estimated_usd_micros: 1_000_000 } },
-          exit_classification: "completed",
+          outcome: { status: "completed" },
+          exit_classification: "success",
           tools: { calls: [{ name: "bash" }] },
           final_text: "All tests pass."
         }),
@@ -154,6 +166,9 @@ async function createHarness(dir: string, options: HarnessOptions = {}): Promise
     if (request.command === "git") {
       if (args.includes("fetch")) return ok();
       if (args.includes("--no-merged")) return ok("");
+      if (args.includes("worktree") && args.includes("list")) {
+        return ok("worktree /product/repo\nHEAD abc\nworktree /product/repo/r6d\n");
+      }
       if (args.includes("remove") || args.includes("branch")) return fail("not found");
       if (args.includes("add") || args.includes("merge") || args.includes("commit") || args.includes("push")) {
         return ok();
@@ -163,7 +178,11 @@ async function createHarness(dir: string, options: HarnessOptions = {}): Promise
           ? ok("internal/store/migrations/00001_init.sql\n")
           : ok("internal/old/main.go\n");
       }
-      if (args.includes("diff")) return ok("");
+      if (args.includes("diff")) {
+        return args.includes("--raw")
+          ? ok(":100644 100644 0000000 0000000 M\tmain.go\n")
+          : ok("");
+      }
       if (args.includes("ls-files")) return ok("");
       if (args.includes("status")) return ok(" M main.go\n");
       return fail(`unexpected git ${args.join(" ")}`);
@@ -180,6 +199,15 @@ async function createHarness(dir: string, options: HarnessOptions = {}): Promise
         return options.shipCreateFail
           ? fail("create failed")
           : ok("https://github.com/mtjikuzu/civiclevy/pull/77\n");
+      }
+      if (args[1] === "view") {
+        return ok(
+          JSON.stringify({
+            statusCheckRollup: [
+              { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS", title: "", detailsUrl: "" }
+            ]
+          })
+        );
       }
       if (args[1] === "checks") {
         return ok(
@@ -253,7 +281,8 @@ function buildResult() {
     exitCode: 0,
     costUsd: 1,
     costKnown: true,
-    exitClassification: "completed",
+    outcomeStatus: "completed",
+    exitClassification: "success",
     toolCalls: [],
     finalText: "All tests pass.",
     excerpt: "",
@@ -439,7 +468,8 @@ describe("crew integration", () => {
           resultFile,
           JSON.stringify({
             usage: { turn: { estimated_usd_micros: 1_000_000 } },
-            exit_classification: "completed",
+            outcome: { status: "completed" },
+            exit_classification: "success",
             tools: { calls: 1 },
             final_text: "Finished after resume."
           }),
@@ -702,7 +732,8 @@ describe("crew integration", () => {
             resultFile,
             JSON.stringify({
               usage: { turn: { estimated_usd_micros: attempt === 1 ? 1_000_000 : 2_000_000 } },
-              exit_classification: "completed",
+              outcome: { status: "completed" },
+              exit_classification: "success",
               tools: { calls: 1 },
               final_text: "done"
             }),
@@ -744,7 +775,8 @@ describe("crew integration", () => {
             resultFile,
             JSON.stringify({
               usage: { turn: { estimated_usd_micros: 2_000_000 } },
-              exit_classification: "completed",
+              outcome: { status: "completed" },
+              exit_classification: "success",
               tools: { calls: 1 },
               final_text: "Done."
             }),
@@ -776,21 +808,37 @@ describe("crew integration", () => {
         reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
         extraRunner: (request) => {
           const args = request.args ?? [];
-          if (request.command === "gh" && args[0] === "pr" && args[1] === "checks") {
+          if (request.command === "gh" && args[0] === "pr" && args[1] === "view") {
             checkCalls += 1;
             return checkCalls === 1
               ? ok(
-                  JSON.stringify([
-                    {
-                      name: "ci",
-                      state: "FAILURE",
-                      bucket: "fail",
-                      description: "tests failed",
-                      link: "https://ci/1"
-                    }
-                  ])
+                  JSON.stringify({
+                    statusCheckRollup: [
+                      {
+                        __typename: "CheckRun",
+                        name: "ci",
+                        status: "COMPLETED",
+                        conclusion: "FAILURE",
+                        title: "tests failed",
+                        detailsUrl: "https://ci/1"
+                      }
+                    ]
+                  })
                 )
-              : ok(JSON.stringify([{ name: "ci", state: "SUCCESS", bucket: "pass" }]));
+              : ok(
+                  JSON.stringify({
+                    statusCheckRollup: [
+                      {
+                        __typename: "CheckRun",
+                        name: "ci",
+                        status: "COMPLETED",
+                        conclusion: "SUCCESS",
+                        title: "",
+                        detailsUrl: ""
+                      }
+                    ]
+                  })
+                );
           }
           return undefined;
         },
@@ -804,7 +852,8 @@ describe("crew integration", () => {
             resultFile,
             JSON.stringify({
               usage: { turn: { estimated_usd_micros: isFix ? fixRoundCost : 1_000_000 } },
-              exit_classification: "completed",
+              outcome: { status: "completed" },
+              exit_classification: "success",
               tools: { calls: 1 },
               final_text: "Done."
             }),
@@ -917,11 +966,20 @@ describe("crew integration", () => {
         reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
         extraRunner: (request) => {
           const args = request.args ?? [];
-          if (request.command === "gh" && args[0] === "pr" && args[1] === "checks") {
+          if (request.command === "gh" && args[0] === "pr" && args[1] === "view") {
             return ok(
-              JSON.stringify([
-                { name: "ci", state: "FAILURE", bucket: "fail", description: "tests failed", link: "" }
-              ])
+              JSON.stringify({
+                statusCheckRollup: [
+                  {
+                    __typename: "CheckRun",
+                    name: "ci",
+                    status: "COMPLETED",
+                    conclusion: "FAILURE",
+                    title: "tests failed",
+                    detailsUrl: ""
+                  }
+                ]
+              })
             );
           }
           return undefined;
@@ -934,7 +992,8 @@ describe("crew integration", () => {
             resultFile,
             JSON.stringify({
               usage: { turn: { estimated_usd_micros: isFix ? 300_000 : 1_000_000 } },
-              exit_classification: "completed",
+              outcome: { status: "completed" },
+              exit_classification: "success",
               tools: { calls: 1 },
               final_text: "Done."
             }),
@@ -989,24 +1048,24 @@ describe("crew integration", () => {
     });
   });
 
-  it("records unknown Tirion cost and shows cost unavailable in the report", async () => {
+  it("fails a build with no Tirion result file and shows cost unavailable in the report", async () => {
     await withTempDir(async (dir) => {
       const h = await createHarness(dir, {
+        configOverrides: { maxItemFailures: 1 },
         reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
         tirionImpl: () => ok()
       });
       const result = await runCrewNight(h.deps);
       expect(result.exitCode).toBe(0);
       const events = await readEvents(h.runDir);
-      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "succeeded");
-      expect(buildEvent).toMatchObject({ costKnown: false });
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "failed");
+      expect(buildEvent).toMatchObject({ item: "R6d", costKnown: false });
       expect(buildEvent?.costUsd).toBeUndefined();
-      const shipEvent = events.find((event) => event.step === "ship" && event.outcome === "shipped");
-      expect(shipEvent).toMatchObject({ itemCostKnown: false, itemCostUsd: 0.1 });
-      const create = h.runner.requests.find(
-        (request) => request.command === "gh" && request.args?.[1] === "create"
+      expect(String(buildEvent?.reason)).toContain("missing completed/success result");
+      expect(events.some((event) => event.step === "ship" && event.outcome === "shipped")).toBe(false);
+      expect(h.runner.requests.some((request) => request.command === "gh" && request.args?.[1] === "create")).toBe(
+        false
       );
-      expect(create?.args?.join(" ")).toContain("Cost: cost unavailable");
       const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
       expect(markdown).toContain("R6d: cost unavailable");
       expect(markdown).toContain("| R6d | cost unavailable |");
@@ -1112,7 +1171,8 @@ describe("crew integration", () => {
             resultFile,
             JSON.stringify({
               usage: { turn: { estimated_usd_micros: 500_000 } },
-              exit_classification: "completed",
+              outcome: { status: "completed" },
+              exit_classification: "success",
               tools: { calls: 1 },
               final_text: "Done."
             }),
@@ -1162,14 +1222,14 @@ describe("crew integration", () => {
     });
   });
 
-  it("treats a successful build with no worktree changes as failed", async () => {
+  it("treats a successful build with no worktree changes as failed and uses the final summary", async () => {
     await withTempDir(async (dir) => {
       const h = await createHarness(dir, {
         configOverrides: { maxItemFailures: 1 },
         extraRunner: (request) => {
           const args = request.args ?? [];
-          if (request.command === "git" && args.includes("status")) return ok("");
-          if (request.command === "git" && args.includes("rev-list")) return ok("0\n");
+          if (request.command === "git" && args.includes("--raw")) return ok("");
+          if (request.command === "git" && args.includes("ls-files") && args.includes("--others")) return ok("");
           return undefined;
         }
       });
@@ -1177,13 +1237,146 @@ describe("crew integration", () => {
       expect(result.exitCode).toBe(0);
       const events = await readEvents(h.runDir);
       const buildEvent = events.find((event) => event.step === "build" && event.outcome === "failed");
-      expect(buildEvent).toMatchObject({ item: "R6d", reason: "build produced no changes" });
+      expect(buildEvent).toMatchObject({ item: "R6d" });
+      expect(String(buildEvent?.reason)).toContain("build produced no changes");
+      expect(String(buildEvent?.reason)).toContain("All tests pass.");
       expect(events.some((event) => event.step === "verify")).toBe(false);
       expect(events.some((event) => event.step === "gate")).toBe(false);
       expect(events.some((event) => event.step === "ship")).toBe(false);
       expect(events.some((event) => event.outcome === "blocked")).toBe(true);
       const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
       expect(markdown).toContain("build produced no changes");
+    });
+  });
+
+  it("fails a build that only adds a gitlink under .worktrees and opens no PR", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        configOverrides: { maxItemFailures: 1 },
+        extraRunner: (request) => {
+          const args = request.args ?? [];
+          if (request.command === "git" && args.includes("--raw")) {
+            return ok(":000000 160000 0000000 abc123 A\t.worktrees/r10b-enforce-expiry\n");
+          }
+          if (request.command === "git" && args.includes("ls-files") && args.includes("--others")) return ok("");
+          return undefined;
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "failed");
+      expect(String(buildEvent?.reason)).toContain("gitlink .worktrees/r10b-enforce-expiry");
+      expect(events.some((event) => event.step === "verify")).toBe(false);
+      expect(events.some((event) => event.step === "ship")).toBe(false);
+      expect(h.runner.requests.some((request) => request.command === "gh" && request.args?.[1] === "create")).toBe(
+        false
+      );
+      expect(h.runner.requests.some((request) => (request.args ?? []).includes("push"))).toBe(false);
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("gitlink .worktrees/r10b-enforce-expiry");
+    });
+  });
+
+  it("fails a build that finishes with a non-completed outcome and records its summary", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        configOverrides: { maxItemFailures: 1 },
+        tirionImpl: async (_request, resultFile) => {
+          await mkdir(dirname(resultFile), { recursive: true });
+          await writeFile(
+            resultFile,
+            JSON.stringify({
+              usage: { turn: { estimated_usd_micros: 100_000 } },
+              outcome: { status: "incomplete", reason: "blocked" },
+              exit_classification: "success",
+              tools: { calls: 2 },
+              final_text: "Stopped: the spec conflicts with the repository."
+            }),
+            "utf8"
+          );
+          return ok();
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "failed");
+      expect(String(buildEvent?.reason)).toContain("Stopped: the spec conflicts with the repository.");
+      expect(events.some((event) => event.step === "verify")).toBe(false);
+      expect(events.some((event) => event.step === "ship")).toBe(false);
+    });
+  });
+
+  it("fails a build that leaves new git worktrees registered for the repository", async () => {
+    await withTempDir(async (dir) => {
+      let listCalls = 0;
+      const h = await createHarness(dir, {
+        configOverrides: { maxItemFailures: 1 },
+        extraRunner: (request) => {
+          const args = request.args ?? [];
+          if (request.command === "git" && args.includes("worktree") && args.includes("list")) {
+            listCalls += 1;
+            return ok(
+              listCalls === 1
+                ? "worktree /product/repo\nHEAD abc\nworktree /product/repo/r6d\n"
+                : "worktree /product/repo\nHEAD abc\nworktree /product/repo/r6d\nworktree /product/repo/.worktrees/nested\n"
+            );
+          }
+          return undefined;
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "failed");
+      expect(String(buildEvent?.reason)).toContain("build registered new git worktrees");
+      expect(String(buildEvent?.reason)).toContain("/product/repo/.worktrees/nested");
+      expect(events.some((event) => event.step === "verify")).toBe(false);
+      expect(events.some((event) => event.step === "ship")).toBe(false);
+    });
+  });
+
+  it("skips items that depend on an item that failed or was not shipped and records why", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        items: [r6dItem, r10cItem],
+        configOverrides: { maxItemFailures: 1 },
+        tirionImpl: async (_request, resultFile) => {
+          await mkdir(dirname(resultFile), { recursive: true });
+          await writeFile(
+            resultFile,
+            JSON.stringify({
+              usage: { turn: { estimated_usd_micros: 100_000 } },
+              outcome: { status: "completed" },
+              exit_classification: "success",
+              tools: { calls: 1 },
+              final_text: "Stopped before implementation: spec conflict."
+            }),
+            "utf8"
+          );
+          return ok();
+        },
+        extraRunner: (request) => {
+          const args = request.args ?? [];
+          if (request.command === "git" && args.includes("--raw")) return ok("");
+          if (request.command === "git" && args.includes("ls-files") && args.includes("--others")) return ok("");
+          return undefined;
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(h.tirionRequests).toHaveLength(1);
+      expect(h.tirionRequests[0]?.cwd).toBe(join(h.worktreeRoot, "r6d"));
+      const events = await readEvents(h.runDir);
+      expect(events.some((event) => event.item === "R10c" && event.step === "build")).toBe(false);
+      const skippedEntry = events
+        .flatMap((event) => (Array.isArray(event.skipped) ? (event.skipped as { id: string; reason: string }[]) : []))
+        .find((entry) => entry.id === "R10c");
+      expect(skippedEntry?.reason).toContain("dependency not shipped");
+      expect(skippedEntry?.reason).toContain("spec conflict");
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).not.toContain("R10c: [");
     });
   });
 

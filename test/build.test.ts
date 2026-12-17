@@ -87,13 +87,15 @@ describe("tirion build step", () => {
     expect(
       parseTirionResult({
         usage: { turn: { estimated_usd_micros: 1_250_000 } },
-        exit_classification: "completed",
+        outcome: { status: "completed" },
+        exit_classification: "success",
         tools: { calls: [{ name: "bash" }] },
         final_text: "All green"
       })
     ).toEqual({
       costUsd: 1.25,
-      exitClassification: "completed",
+      outcomeStatus: "completed",
+      exitClassification: "success",
       toolCalls: [{ name: "bash" }],
       finalText: "All green",
       outcomeReason: "",
@@ -101,6 +103,7 @@ describe("tirion build step", () => {
     });
     expect(parseTirionResult(null)).toEqual({
       costUsd: 0,
+      outcomeStatus: "",
       exitClassification: "unknown",
       toolCalls: [],
       finalText: "",
@@ -109,6 +112,7 @@ describe("tirion build step", () => {
     });
     expect(parseTirionResult({ usage: "bad", tools: 5 })).toEqual({
       costUsd: 0,
+      outcomeStatus: "",
       exitClassification: "unknown",
       toolCalls: [],
       finalText: "",
@@ -195,7 +199,8 @@ describe("tirion build step", () => {
         startedAt: new Date("2025-05-01T22:00:00.000Z"),
         readResultFile: async () => ({
           costUsd: 1.5,
-          exitClassification: "completed",
+          outcomeStatus: "completed",
+          exitClassification: "success",
           toolCalls: 12,
           finalText: "summary",
           outcomeReason: "",
@@ -207,7 +212,8 @@ describe("tirion build step", () => {
         exitCode: 0,
         costUsd: 1.5,
         costKnown: true,
-        exitClassification: "completed",
+        outcomeStatus: "completed",
+        exitClassification: "success",
         toolCalls: 12,
         finalText: "summary",
         excerpt: "",
@@ -233,7 +239,8 @@ describe("tirion build step", () => {
           resultFile,
           JSON.stringify({
             usage: { turn: { estimated_usd_micros: 250_000 } },
-            exit_classification: "completed",
+            outcome: { status: "completed" },
+            exit_classification: "success",
             tools: { calls: 3 },
             final_text: "fixed"
           }),
@@ -359,7 +366,8 @@ describe("tirion build step", () => {
           resultFile,
           JSON.stringify({
             usage: { turn: { estimated_usd_micros: 750_000 } },
-            exit_classification: "completed",
+            outcome: { status: "completed" },
+            exit_classification: "success",
             tools: { calls: 1 },
             final_text: "done"
           }),
@@ -386,6 +394,55 @@ describe("tirion build step", () => {
     });
   });
 
+  it("treats a completed/success result as required for build success", async () => {
+    await withTempDir(async (dir) => {
+      const taskFile = join(dir, "task.md");
+      await writeTaskFile(taskFile, "TASK");
+      const buildWith = async (parsed: Awaited<ReturnType<typeof import("../src/build.js").readTirionResultFile>>) =>
+        buildItem({
+          runner: runnerFrom(() => ok()),
+          worktreePath: "/wt",
+          sessionId: "s",
+          resume: false,
+          timeoutSeconds: 60,
+          maxModelRequests: 5,
+          resultFile: join(dir, "missing.json"),
+          taskFile,
+          promptFile: taskFile,
+          env: {},
+          clock: { now: () => new Date("2025-05-01T22:00:00.000Z") },
+          startedAt: new Date("2025-05-01T22:00:00.000Z"),
+          readResultFile: async () => parsed
+        });
+      const wrongOutcome = await buildWith({
+        costUsd: 1,
+        outcomeStatus: "incomplete",
+        exitClassification: "success",
+        toolCalls: [],
+        finalText: "Stopped early on a spec conflict.",
+        outcomeReason: "",
+        error: ""
+      });
+      expect(wrongOutcome.status).toBe("failed");
+      expect(wrongOutcome.excerpt).toContain("Stopped early on a spec conflict.");
+      const wrongClassification = await buildWith({
+        costUsd: 1,
+        outcomeStatus: "completed",
+        exitClassification: "failure",
+        toolCalls: [],
+        finalText: "Stopped on conflict.",
+        outcomeReason: "",
+        error: ""
+      });
+      expect(wrongClassification.status).toBe("failed");
+      expect(wrongClassification.excerpt).toContain("Stopped on conflict.");
+      const missing = await buildWith(null);
+      expect(missing.status).toBe("failed");
+      expect(missing.costKnown).toBe(false);
+      expect(missing.excerpt).toContain("missing completed/success result");
+    });
+  });
+
   it("marks a build that stopped at the model-request cap", async () => {
     await withTempDir(async (dir) => {
       const taskFile = join(dir, "task.md");
@@ -405,6 +462,7 @@ describe("tirion build step", () => {
         startedAt: new Date("2025-05-01T22:00:00.000Z"),
         readResultFile: async () => ({
           costUsd: 0.5,
+          outcomeStatus: "incomplete",
           exitClassification: "incomplete",
           toolCalls: 250,
           finalText: "stopped at the model-request limit (250 of 250 model requests)",

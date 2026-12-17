@@ -36,7 +36,7 @@ import type {
   NightEvent
 } from "./types.js";
 import { verifyWorktree } from "./verify.js";
-import { createFreshWorktree, worktreeHasChanges } from "./worktree.js";
+import { createFreshWorktree, inspectWorktreeChanges, listRegisteredWorktrees } from "./worktree.js";
 
 export interface CrewPaths {
   repoRoot: string;
@@ -295,7 +295,8 @@ async function enterReportStep(runtime: CrewRuntime, current: Checkpoint): Promi
 
 async function pickStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
   const { config, log, paths, backlog, night } = runtime;
-  const spend = eventsSpendUsd(await log.read());
+  const events = await log.read();
+  const spend = eventsSpendUsd(events);
   if (spend >= config.budgets.nightlyUsd) {
     await log.append({
       step: "pick",
@@ -308,11 +309,18 @@ async function pickStep(runtime: CrewRuntime, current: Checkpoint): Promise<void
     return;
   }
   const ledger = await loadLedger(paths.runsDir);
+  const failedTonight = new Map<string, string>();
+  for (const event of events) {
+    if (event.item === null || !isItemFailureEvent(event) || failedTonight.has(event.item)) continue;
+    const reason = typeof event.reason === "string" && event.reason !== "" ? event.reason : event.outcome;
+    failedTonight.set(event.item, reason);
+  }
   const result = pickItem({
     items: backlog,
     completed: config.completedItems,
     ledger,
-    maxFailures: config.maxItemFailures
+    maxFailures: config.maxItemFailures,
+    failedTonight
   });
   for (const blocked of result.newlyBlocked) {
     await log.append({ step: "pick", item: blocked.id, outcome: "blocked", reason: blocked.reason });
@@ -491,6 +499,7 @@ async function logBuildEvent(
     durationMs: build.durationMs,
     sessionId,
     resumed,
+    outcomeStatus: build.outcomeStatus,
     exitClassification: build.exitClassification,
     toolCalls: build.toolCalls
   };
@@ -530,6 +539,53 @@ async function recordBuildFailure(
   await runtime.save(freshCheckpoint(runtime.night, "pick", current.startedAt));
 }
 
+function finalSummaryExcerpt(build: BuildResult, redactor: Redactor): string {
+  const text = build.finalText.trim();
+  if (text === "") return "";
+  return redactor.redactString(text).replace(/\s+/g, " ").trim().slice(0, 600);
+}
+
+async function enforceBuildChanges(
+  runtime: CrewRuntime,
+  worktreePath: string,
+  build: BuildResult,
+  beforeWorktrees: string[] | null
+): Promise<{ build: BuildResult; failureReason: string | null }> {
+  const timeoutMs = runtime.config.timeouts.commandSeconds * 1000;
+  let next = build;
+  let failureReason = buildFailureReason(build);
+  if (failureReason === null) {
+    const inspection = await inspectWorktreeChanges({
+      runner: runtime.deps.runner,
+      worktreePath,
+      timeoutMs
+    });
+    if (!inspection.ok) {
+      const summary = finalSummaryExcerpt(build, runtime.deps.redactor);
+      if (inspection.reason === "build produced no changes") {
+        failureReason = summary !== "" ? `build produced no changes: ${summary}` : "build produced no changes";
+      } else {
+        failureReason = inspection.reason ?? "worktree changes are not shippable";
+      }
+      next = { ...next, status: "failed", excerpt: failureReason ?? "build failed" };
+    }
+  }
+  const afterWorktrees = await listRegisteredWorktrees({
+    runner: runtime.deps.runner,
+    repoPath: worktreePath,
+    timeoutMs
+  });
+  if (beforeWorktrees !== null && afterWorktrees !== null) {
+    const added = afterWorktrees.filter((path) => !beforeWorktrees.includes(path));
+    if (added.length > 0) {
+      const worktreeReason = `build registered new git worktrees: ${added.join(", ")}`;
+      failureReason = failureReason === null ? worktreeReason : `${failureReason}; ${worktreeReason}`;
+      next = { ...next, status: "failed", excerpt: next.excerpt !== "" ? next.excerpt : worktreeReason };
+    }
+  }
+  return { build: next, failureReason };
+}
+
 async function buildStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
   const item = current.item;
   if (!item) throw new Error("checkpoint step build has no item");
@@ -545,7 +601,12 @@ async function buildStep(runtime: CrewRuntime, current: Checkpoint): Promise<voi
     promptFile = launch.active.retryPromptFile;
   }
   const startedAt = launch.active.buildStartedAt !== undefined ? new Date(launch.active.buildStartedAt) : runtime.clock.now();
-  let build = await buildItem({
+  const beforeWorktrees = await listRegisteredWorktrees({
+    runner: runtime.deps.runner,
+    repoPath: worktree.worktreePath,
+    timeoutMs: runtime.config.timeouts.commandSeconds * 1000
+  });
+  const rawBuild = await buildItem({
     runner: runtime.deps.tirionRunner,
     worktreePath: worktree.worktreePath,
     sessionId: launch.sessionId,
@@ -560,24 +621,20 @@ async function buildStep(runtime: CrewRuntime, current: Checkpoint): Promise<voi
     startedAt,
     redactor: runtime.deps.redactor
   });
-  let failureReason = buildFailureReason(build);
-  if (failureReason === null) {
-    const changed = await worktreeHasChanges({
-      runner: runtime.deps.runner,
-      worktreePath: worktree.worktreePath,
-      timeoutMs: runtime.config.timeouts.commandSeconds * 1000
-    });
-    if (!changed) {
-      build = { ...build, status: "failed", excerpt: "build produced no changes" };
-      failureReason = "build produced no changes";
-    }
-  }
-  await logBuildEvent(runtime, item, build, launch.sessionId, launch.alreadyLaunched, failureReason);
-  if (failureReason !== null) {
-    await recordBuildFailure(runtime, current, item, failureReason);
+  const enforced = await enforceBuildChanges(runtime, worktree.worktreePath, rawBuild, beforeWorktrees);
+  await logBuildEvent(
+    runtime,
+    item,
+    enforced.build,
+    launch.sessionId,
+    launch.alreadyLaunched,
+    enforced.failureReason
+  );
+  if (enforced.failureReason !== null) {
+    await recordBuildFailure(runtime, current, item, enforced.failureReason);
     return;
   }
-  await runtime.save({ ...launch.active, step: "verify", buildResult: build });
+  await runtime.save({ ...launch.active, step: "verify", buildResult: enforced.build });
 }
 
 async function verifyStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {

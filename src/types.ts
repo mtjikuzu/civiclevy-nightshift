@@ -92,6 +92,7 @@ export interface BuildResult {
   exitCode: number;
   costUsd: number;
   costKnown: boolean;
+  outcomeStatus: string;
   exitClassification: string;
   toolCalls: unknown;
   finalText: string;

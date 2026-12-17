@@ -107,6 +107,136 @@ export interface WorktreeChangesOptions {
   base?: string;
 }
 
+export interface WorktreeChangeInspection {
+  ok: boolean;
+  changedFiles: string[];
+  violations: string[];
+  reason: string | null;
+}
+
+interface RawDiffEntry {
+  oldMode: string;
+  newMode: string;
+  path: string;
+}
+
+function parseRawDiff(stdout: string): RawDiffEntry[] {
+  const entries: RawDiffEntry[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (rawLine === "") continue;
+    const tab = rawLine.indexOf("\t");
+    if (tab === -1) continue;
+    const meta = rawLine.slice(0, tab).split(" ");
+    const path = rawLine.slice(tab + 1).trim();
+    if (path === "") continue;
+    entries.push({
+      oldMode: (meta[0] ?? "").replace(/^:/, ""),
+      newMode: meta[1] ?? "",
+      path
+    });
+  }
+  return entries;
+}
+
+function isUnderWorktrees(path: string): boolean {
+  return path.split("/").includes(".worktrees");
+}
+
+/**
+ * Checks that a worktree has a real change to ship: at least one changed regular
+ * file, no gitlinks (mode 160000), no nested repositories and nothing under
+ * `.worktrees/`.
+ */
+export async function inspectWorktreeChanges(options: WorktreeChangesOptions): Promise<WorktreeChangeInspection> {
+  const { runner, worktreePath, timeoutMs } = options;
+  const base = options.base ?? "origin/main";
+  const diff = await runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "diff", "--raw", "--no-renames", base],
+    timeoutMs
+  });
+  if (diff.exitCode !== 0) {
+    return {
+      ok: false,
+      changedFiles: [],
+      violations: [],
+      reason: `git diff failed: ${excerpt(diff)}`
+    };
+  }
+  const others = await runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "ls-files", "--others", "--exclude-standard", "-z"],
+    timeoutMs
+  });
+  if (others.exitCode !== 0) {
+    return {
+      ok: false,
+      changedFiles: [],
+      violations: [],
+      reason: `git ls-files failed: ${excerpt(others)}`
+    };
+  }
+
+  const violations: string[] = [];
+  const changed = new Set<string>();
+  for (const entry of parseRawDiff(diff.stdout)) {
+    if (entry.oldMode === "160000" || entry.newMode === "160000") {
+      violations.push(`gitlink ${entry.path}`);
+      continue;
+    }
+    if (isUnderWorktrees(entry.path)) {
+      violations.push(`path under .worktrees/: ${entry.path}`);
+      continue;
+    }
+    changed.add(entry.path);
+  }
+  for (const rawPath of others.stdout.split("\0")) {
+    const path = rawPath.trim();
+    if (path === "") continue;
+    if (isUnderWorktrees(path)) {
+      violations.push(`path under .worktrees/: ${path}`);
+      continue;
+    }
+    if (path.endsWith("/")) {
+      violations.push(`nested repository ${path.slice(0, -1)}`);
+      continue;
+    }
+    changed.add(path);
+  }
+
+  if (violations.length > 0) {
+    return {
+      ok: false,
+      changedFiles: [...changed],
+      violations,
+      reason: `worktree changes are not shippable: ${violations.join("; ")}`
+    };
+  }
+  if (changed.size === 0) {
+    return { ok: false, changedFiles: [], violations: [], reason: "build produced no changes" };
+  }
+  return { ok: true, changedFiles: [...changed], violations: [], reason: null };
+}
+
+/** Lists worktree paths registered with the repository, or null when git fails. */
+export async function listRegisteredWorktrees(options: {
+  runner: CommandRunner;
+  repoPath: string;
+  timeoutMs: number;
+}): Promise<string[] | null> {
+  const result = await options.runner.run({
+    command: "git",
+    args: ["-C", options.repoPath, "worktree", "list", "--porcelain"],
+    timeoutMs: options.timeoutMs
+  });
+  if (result.exitCode !== 0) return null;
+  const paths: string[] = [];
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) paths.push(line.slice("worktree ".length).trim());
+  }
+  return paths;
+}
+
 /** True when the worktree has uncommitted changes or commits ahead of the base branch. */
 export async function worktreeHasChanges(options: WorktreeChangesOptions): Promise<boolean> {
   const { runner, worktreePath, timeoutMs } = options;

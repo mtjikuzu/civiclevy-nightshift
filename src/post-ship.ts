@@ -47,6 +47,54 @@ export function parsePrChecks(stdout: string): PrCheck[] | null {
   return checks;
 }
 
+function textField(entry: Record<string, unknown>, key: string): string {
+  const value = entry[key];
+  return typeof value === "string" ? value : "";
+}
+
+function rollupEntryToCheck(entry: Record<string, unknown>): PrCheck {
+  const bucket = textField(entry, "bucket");
+  if (textField(entry, "__typename") === "StatusContext" || (textField(entry, "context") !== "" && textField(entry, "name") === "")) {
+    return {
+      name: textField(entry, "context") || textField(entry, "name"),
+      state: textField(entry, "state"),
+      bucket: bucket,
+      description: textField(entry, "description"),
+      link: textField(entry, "targetUrl") || textField(entry, "link")
+    };
+  }
+  const conclusion = textField(entry, "conclusion");
+  const status = textField(entry, "status");
+  const state = conclusion !== "" && conclusion.toLowerCase() !== "null" ? conclusion : status;
+  return {
+    name: textField(entry, "name") || textField(entry, "context"),
+    state,
+    bucket,
+    description: textField(entry, "title") || textField(entry, "description"),
+    link: textField(entry, "detailsUrl") || textField(entry, "link") || textField(entry, "targetUrl")
+  };
+}
+
+/** Parses `gh pr view --json statusCheckRollup` (CheckRun and StatusContext entries). */
+export function parseStatusCheckRollup(stdout: string): PrCheck[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout) as unknown;
+  } catch {
+    return null;
+  }
+  if (Array.isArray(parsed)) return parsePrChecks(stdout);
+  if (parsed === null || typeof parsed !== "object") return null;
+  const rollup = (parsed as Record<string, unknown>).statusCheckRollup;
+  if (!Array.isArray(rollup)) return null;
+  const checks: PrCheck[] = [];
+  for (const raw of rollup) {
+    if (raw === null || typeof raw !== "object") continue;
+    checks.push(rollupEntryToCheck(raw as Record<string, unknown>));
+  }
+  return checks;
+}
+
 function classifyCheck(check: PrCheck): "pass" | "fail" | "pending" {
   const bucket = check.bucket.trim().toLowerCase();
   if (bucket === "pass" || bucket === "skipping") return "pass";
@@ -59,7 +107,8 @@ function classifyCheck(check: PrCheck): "pass" | "fail" | "pending" {
     state === "error" ||
     state === "cancelled" ||
     state === "timed_out" ||
-    state === "action_required"
+    state === "action_required" ||
+    state === "startup_failure"
   ) {
     return "fail";
   }
@@ -128,17 +177,11 @@ export async function waitForPrGate(options: WaitForPrGateOptions): Promise<PrGa
   for (let poll = 0; poll < maxPolls; poll += 1) {
     const result = await options.runner.run({
       command: "gh",
-      args: [
-        "pr",
-        "checks",
-        String(options.prNumber),
-        "--json",
-        "name,state,bucket,description,link"
-      ],
+      args: ["pr", "view", String(options.prNumber), "--json", "statusCheckRollup"],
       cwd: options.worktreePath,
       timeoutMs: options.commandTimeoutMs
     });
-    const checks = parsePrChecks(result.stdout);
+    const checks = parseStatusCheckRollup(result.stdout);
     if (checks !== null) {
       const evaluated = evaluatePrChecks(checks);
       state.ciStatus = evaluated.status;

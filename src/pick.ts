@@ -21,6 +21,7 @@ export function pickItem(input: {
   completed: readonly string[];
   ledger: Ledger;
   maxFailures: number;
+  failedTonight?: ReadonlyMap<string, string>;
 }): PickResult {
   const completed = new Set(input.completed);
   const skipped: SkippedItem[] = [];
@@ -49,7 +50,18 @@ export function pickItem(input: {
     }
     const missing = item.dependencies.filter((dep) => !completed.has(dep) && !input.ledger.shipped[dep]);
     if (missing.length > 0) {
-      skipped.push({ id: item.id, reason: `waiting on ${missing.join(", ")}` });
+      const failedDeps = missing.filter(
+        (dep) => input.failedTonight?.has(dep) === true || (input.ledger.failures[dep] ?? 0) > 0
+      );
+      if (failedDeps.length > 0) {
+        const details = failedDeps.map((dep) => {
+          const reason = input.failedTonight?.get(dep) ?? input.ledger.lastFailureReason[dep];
+          return reason !== undefined && reason !== "" ? `${dep} (${reason})` : dep;
+        });
+        skipped.push({ id: item.id, reason: `dependency not shipped: ${details.join(", ")}` });
+      } else {
+        skipped.push({ id: item.id, reason: `waiting on ${missing.join(", ")}` });
+      }
       continue;
     }
     return { picked: item, skipped, newlyBlocked };

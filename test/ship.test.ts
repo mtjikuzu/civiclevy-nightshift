@@ -38,7 +38,8 @@ const buildResult: BuildResult = {
   exitCode: 0,
   costUsd: 1.25,
   costKnown: true,
-  exitClassification: "completed",
+  outcomeStatus: "completed",
+  exitClassification: "success",
   toolCalls: 9,
   finalText: "Implemented the amendment flow.\nCo-Authored-By: Bot <bot@example.com>",
   excerpt: "",
@@ -63,6 +64,8 @@ function sonarStub(gate: string | null = "OK"): SonarService & { gateCalls: numb
 
 function shipRunner(overrides: {
   list?: CommandResult;
+  rawDiff?: CommandResult;
+  untracked?: CommandResult;
   status?: CommandResult;
   add?: CommandResult;
   commit?: CommandResult;
@@ -75,6 +78,12 @@ function shipRunner(overrides: {
     const args = request.args ?? [];
     if (request.command === "gh" && args[0] === "pr" && args[1] === "list") {
       return overrides.list ?? ok("[]");
+    }
+    if (request.command === "git" && args.includes("--raw")) {
+      return overrides.rawDiff ?? ok(":100644 100644 0000000 0000000 M\tmain.go\n");
+    }
+    if (request.command === "git" && args.includes("ls-files") && args.includes("--others")) {
+      return overrides.untracked ?? ok("");
     }
     if (request.command === "git" && args.includes("status")) return overrides.status ?? ok(" M main.go\n");
     if (request.command === "git" && args.includes("add")) return overrides.add ?? ok();
@@ -238,6 +247,27 @@ describe("ship step", () => {
     expect(result.prNumber).toBeNull();
     expect(result.sonarGate).toBeNull();
     expect(sonar.gateCalls).toEqual([]);
+  });
+
+  it("refuses to commit or push when the diff adds only gitlinks or .worktrees paths", async () => {
+    const writes: string[] = [];
+    const { result } = await runShip({
+      writes,
+      rawDiff: ok(":000000 160000 0000000 abc123 A\t.worktrees/r10b-enforce-expiry\n")
+    });
+    expect(result.shipped).toBe(false);
+    expect(result.reason).toContain("not shippable");
+    expect(result.reason).toContain("gitlink");
+    expect(writes.some((entry) => entry.includes("commit") || entry.includes("push"))).toBe(false);
+    expect(writes.some((entry) => entry.includes("pr create"))).toBe(false);
+  });
+
+  it("refuses to commit when the worktree has no changes", async () => {
+    const writes: string[] = [];
+    const { result } = await runShip({ writes, rawDiff: ok(""), untracked: ok("") });
+    expect(result.shipped).toBe(false);
+    expect(result.reason).toBe("build produced no changes");
+    expect(writes.some((entry) => entry.includes("commit") || entry.includes("push"))).toBe(false);
   });
 
   it("reports failures at status, add, commit, push and pr create without claiming shipped", async () => {

@@ -52,7 +52,7 @@ export function deterministicTaskPrompt(item: BacklogItem, options: TemplateOpti
     ? "go.mod/go.sum may change only as the item allows; record why."
     : "go.mod/go.sum unchanged (no new dependencies).";
 
-  return `You are working in ${options.worktreePath}, a git worktree of ${options.productRepo} on branch ${options.branch}, freshly cut from origin/main. Do not commit, push, or change branches.
+  return `You are working in ${options.worktreePath}, a git worktree of ${options.productRepo} on branch ${options.branch}, freshly cut from origin/main. Work only in your current directory; never create git worktrees or branches and never write outside it. Do not commit, push, or change branches.
 
 ${specRead}
 
