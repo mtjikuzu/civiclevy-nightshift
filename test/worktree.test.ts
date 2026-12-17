@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createFreshWorktree, orderCrewBranches, parseCrewBranches } from "../src/worktree.js";
+import { createFreshWorktree, orderCrewBranches, parseCrewBranches, worktreeHasChanges } from "../src/worktree.js";
 import { fail, ok, runnerFrom } from "./helpers.js";
 
 describe("worktree management", () => {
@@ -50,6 +50,45 @@ describe("worktree management", () => {
     expect(requests).toContain(`-C /worktrees/r6d merge --no-edit night/r7a`);
     expect(requests).toContain(`-C /worktrees/r6d merge --no-edit night/r6c`);
     expect(requests.some((line) => line.includes("merge --no-edit night/r6d"))).toBe(false);
+  });
+
+  it("detects worktree changes from status, commits ahead or a diff fallback", async () => {
+    const statusChanged = runnerFrom(() => ok(" M main.go\n"));
+    expect(
+      await worktreeHasChanges({ runner: statusChanged, worktreePath: "/wt", timeoutMs: 100 })
+    ).toBe(true);
+    expect(statusChanged.requests).toHaveLength(1);
+
+    const committed = runnerFrom((request) => {
+      if (request.args?.includes("status")) return ok("");
+      return ok("2\n");
+    });
+    expect(
+      await worktreeHasChanges({ runner: committed, worktreePath: "/wt", timeoutMs: 100 })
+    ).toBe(true);
+
+    const clean = runnerFrom((request) => {
+      if (request.args?.includes("status")) return ok("");
+      return ok("0\n");
+    });
+    expect(
+      await worktreeHasChanges({ runner: clean, worktreePath: "/wt", timeoutMs: 100 })
+    ).toBe(false);
+
+    const diffFallback = runnerFrom((request) => {
+      if (request.args?.includes("status")) return ok("");
+      if (request.args?.includes("rev-list")) return fail("no history");
+      if (request.args?.includes("diff")) return ok("main.go\n");
+      return fail("unexpected");
+    });
+    expect(
+      await worktreeHasChanges({ runner: diffFallback, worktreePath: "/wt", timeoutMs: 100 })
+    ).toBe(true);
+
+    const brokenStatus = runnerFrom(() => fail("no repo"));
+    expect(
+      await worktreeHasChanges({ runner: brokenStatus, worktreePath: "/wt", timeoutMs: 100 })
+    ).toBe(true);
   });
 
   it("throws when fetch, worktree add or merge fails", async () => {

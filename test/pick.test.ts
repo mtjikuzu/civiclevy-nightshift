@@ -194,6 +194,23 @@ describe("ledger", () => {
     expect(ledger.shipped.Y?.prUrl).toBeNull();
   });
 
+  it("counts failed, timed_out and request_cap builds as item failures", () => {
+    const ledger = buildLedgerFromNights([
+      {
+        night: "2025-01-04",
+        events: [
+          { ts: "t", step: "build", item: "A", outcome: "failed", reason: "error: boom" },
+          { ts: "t", step: "build", item: "B", outcome: "timed_out" },
+          { ts: "t", step: "build", item: "C", outcome: "request_cap" },
+          { ts: "t", step: "build", item: "D", outcome: "succeeded" }
+        ]
+      }
+    ]);
+    expect(ledger.failures).toEqual({ A: 1, B: 1, C: 1 });
+    expect(ledger.lastFailureReason.A).toBe("error: boom");
+    expect(ledger.lastFailureReason.B).toBe("build failed");
+  });
+
   it("parses JSONL and ignores blank or torn lines", () => {
     expect(
       parseEventsJsonl('{"ts":"1","step":"pick","item":null,"outcome":"picked"}\n\nnot-json\n[1,2]\n')

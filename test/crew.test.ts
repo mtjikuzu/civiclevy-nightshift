@@ -28,6 +28,17 @@ const r6dItem: BacklogItem = {
   order: 0
 };
 
+const r7aItem: BacklogItem = {
+  id: "R7a",
+  title: "Record the tax rate",
+  source: "build-pack",
+  estimateMinutes: 20,
+  dependencies: [],
+  description: "Record a tax rate for a levy.",
+  cases: ["Given a levy, when a tax rate is recorded, then the levy uses it."],
+  order: 1
+};
+
 interface HarnessOptions {
   items?: BacklogItem[];
   configOverrides?: Partial<CrewConfig>;
@@ -713,12 +724,12 @@ describe("crew integration", () => {
     await withTempDir(async (dir) => {
       const h = await createHarness(dir, {
         reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
-        tirionImpl: () => ({ exitCode: 1, stdout: "", stderr: "killed", timedOut: true })
+        tirionImpl: () => ok()
       });
       const result = await runCrewNight(h.deps);
       expect(result.exitCode).toBe(0);
       const events = await readEvents(h.runDir);
-      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "timed_out");
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "succeeded");
       expect(buildEvent).toMatchObject({ costKnown: false });
       expect(buildEvent?.costUsd).toBeUndefined();
       const shipEvent = events.find((event) => event.step === "ship" && event.outcome === "shipped");
@@ -793,14 +804,16 @@ describe("crew integration", () => {
 
       const events = await readEvents(h.runDir);
       const buildEvent = events.find((event) => event.step === "build" && event.outcome === "request_cap");
-      expect(buildEvent).toMatchObject({ item: "R6d", maxModelRequests: 250, count: 250 });
-      expect(events.some((event) => event.step === "gate" && event.outcome === "retry")).toBe(false);
-      expect(events.some((event) => event.step === "build" && event.outcome === "failed" && event.resumed === true)).toBe(false);
-      const gateFailed = events.find((event) => event.step === "gate" && event.outcome === "failed");
-      expect(gateFailed).toMatchObject({
+      expect(buildEvent).toMatchObject({
         item: "R6d",
+        maxModelRequests: 250,
+        count: 250,
         reason: "stopped at the 250-request limit"
       });
+      expect(events.some((event) => event.step === "verify")).toBe(false);
+      expect(events.some((event) => event.step === "gate")).toBe(false);
+      expect(events.some((event) => event.step === "ship")).toBe(false);
+      expect(events.some((event) => event.step === "build" && event.outcome === "failed" && event.resumed === true)).toBe(false);
       expect(events.some((event) => event.outcome === "blocked")).toBe(true);
 
       const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
@@ -810,6 +823,114 @@ describe("crew integration", () => {
       expect(markdown.indexOf(line)).toBeLessThan(markdown.indexOf("## Items shipped"));
       const html = await readFile(join(h.runDir, "report.html"), "utf8");
       expect(html).toContain(`<li>${line}</li>`);
+    });
+  });
+
+  it("stops an item whose build failed and moves on to the next item", async () => {
+    await withTempDir(async (dir) => {
+      let attempt = 0;
+      const h = await createHarness(dir, {
+        items: [r6dItem, r7aItem],
+        configOverrides: { maxItemFailures: 1 },
+        tirionImpl: async (_request, resultFile) => {
+          attempt += 1;
+          if (attempt === 1) {
+            const warning = "warning: settings\n".repeat(80);
+            return { exitCode: 1, stdout: "", stderr: `${warning}error: build exploded`, timedOut: false };
+          }
+          await mkdir(dirname(resultFile), { recursive: true });
+          await writeFile(
+            resultFile,
+            JSON.stringify({
+              usage: { turn: { estimated_usd_micros: 500_000 } },
+              exit_classification: "completed",
+              tools: { calls: 1 },
+              final_text: "Done."
+            }),
+            "utf8"
+          );
+          return ok();
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const failedBuild = events.find(
+        (event) => event.step === "build" && event.item === "R6d" && event.outcome === "failed"
+      );
+      expect(failedBuild).toMatchObject({ reason: "error: build exploded" });
+      expect(events.some((event) => event.item === "R6d" && event.step === "verify")).toBe(false);
+      expect(events.some((event) => event.item === "R6d" && event.step === "gate")).toBe(false);
+      expect(events.some((event) => event.item === "R6d" && event.outcome === "blocked")).toBe(true);
+      expect(
+        events.some((event) => event.item === "R7a" && event.step === "ship" && event.outcome === "shipped")
+      ).toBe(true);
+      expect(h.tirionRequests).toHaveLength(2);
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("R6d: error: build exploded");
+    });
+  });
+
+  it("treats a timed out build as an item failure without verifying or gating", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        configOverrides: { maxItemFailures: 1 },
+        tirionImpl: () => ({ exitCode: 1, stdout: "", stderr: "killed", timedOut: true })
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "timed_out");
+      expect(buildEvent).toMatchObject({
+        item: "R6d",
+        costKnown: false,
+        reason: "tirion timed out after 60s"
+      });
+      expect(events.some((event) => event.step === "verify")).toBe(false);
+      expect(events.some((event) => event.step === "gate")).toBe(false);
+      expect(events.some((event) => event.step === "ship")).toBe(false);
+      expect(events.some((event) => event.outcome === "blocked")).toBe(true);
+    });
+  });
+
+  it("treats a successful build with no worktree changes as failed", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        configOverrides: { maxItemFailures: 1 },
+        extraRunner: (request) => {
+          const args = request.args ?? [];
+          if (request.command === "git" && args.includes("status")) return ok("");
+          if (request.command === "git" && args.includes("rev-list")) return ok("0\n");
+          return undefined;
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "failed");
+      expect(buildEvent).toMatchObject({ item: "R6d", reason: "build produced no changes" });
+      expect(events.some((event) => event.step === "verify")).toBe(false);
+      expect(events.some((event) => event.step === "gate")).toBe(false);
+      expect(events.some((event) => event.step === "ship")).toBe(false);
+      expect(events.some((event) => event.outcome === "blocked")).toBe(true);
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("build produced no changes");
+    });
+  });
+
+  it("counts failed builds toward maxItemFailures", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        tirionImpl: () => ({ exitCode: 1, stdout: "", stderr: "error: broken", timedOut: false })
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      expect(events.filter((event) => event.step === "build" && event.outcome === "failed")).toHaveLength(2);
+      expect(events.filter((event) => event.outcome === "blocked")).toHaveLength(1);
+      expect(events.some((event) => event.step === "verify")).toBe(false);
+      expect(events.some((event) => event.step === "gate")).toBe(false);
+      expect(h.tirionRequests).toHaveLength(2);
     });
   });
 
