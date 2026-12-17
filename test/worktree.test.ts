@@ -1,6 +1,13 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createFreshWorktree, orderCrewBranches, parseCrewBranches, worktreeHasChanges } from "../src/worktree.js";
+import {
+  createFreshWorktree,
+  inspectWorktreeChanges,
+  listRegisteredWorktrees,
+  orderCrewBranches,
+  parseCrewBranches,
+  worktreeHasChanges
+} from "../src/worktree.js";
 import { fail, ok, runnerFrom } from "./helpers.js";
 
 describe("worktree management", () => {
@@ -89,6 +96,79 @@ describe("worktree management", () => {
     expect(
       await worktreeHasChanges({ runner: brokenStatus, worktreePath: "/wt", timeoutMs: 100 })
     ).toBe(true);
+  });
+
+  it("inspects the diff for real regular files and rejects gitlinks, nested repos and .worktrees", async () => {
+    const valid = runnerFrom((request) => {
+      const args = request.args ?? [];
+      if (args.includes("--raw")) return ok(":100644 100644 0000000 0000001 M\tmain.go\n");
+      if (args.includes("--others")) return ok("new.go\0");
+      return fail("unexpected");
+    });
+    expect(
+      await inspectWorktreeChanges({ runner: valid, worktreePath: "/wt", timeoutMs: 100 })
+    ).toEqual({ ok: true, changedFiles: ["main.go", "new.go"], violations: [], reason: null });
+
+    const gitlink = runnerFrom((request) => {
+      if (request.args?.includes("--raw")) {
+        return ok(":000000 160000 0000000 abc123 A\t.worktrees/r10b\n");
+      }
+      return ok("");
+    });
+    const gitlinkResult = await inspectWorktreeChanges({ runner: gitlink, worktreePath: "/wt", timeoutMs: 100 });
+    expect(gitlinkResult.ok).toBe(false);
+    expect(gitlinkResult.violations).toContain("gitlink .worktrees/r10b");
+
+    const nested = runnerFrom((request) => {
+      if (request.args?.includes("--raw")) return ok("");
+      if (request.args?.includes("--others")) return ok("nested/\0");
+      return fail("unexpected");
+    });
+    const nestedResult = await inspectWorktreeChanges({ runner: nested, worktreePath: "/wt", timeoutMs: 100 });
+    expect(nestedResult.ok).toBe(false);
+    expect(nestedResult.violations[0]).toContain("nested repository nested");
+
+    const worktreesPath = runnerFrom((request) => {
+      if (request.args?.includes("--raw")) return ok("");
+      if (request.args?.includes("--others")) return ok(".worktrees/x/file.txt\0");
+      return fail("unexpected");
+    });
+    const wtResult = await inspectWorktreeChanges({ runner: worktreesPath, worktreePath: "/wt", timeoutMs: 100 });
+    expect(wtResult.ok).toBe(false);
+    expect(wtResult.reason).toContain(".worktrees/");
+
+    const clean = runnerFrom((request) => {
+      if (request.args?.includes("--raw")) return ok("");
+      return ok("");
+    });
+    expect(await inspectWorktreeChanges({ runner: clean, worktreePath: "/wt", timeoutMs: 100 })).toEqual({
+      ok: false,
+      changedFiles: [],
+      violations: [],
+      reason: "build produced no changes"
+    });
+
+    const diffFails = runnerFrom(() => fail("bad diff"));
+    expect((await inspectWorktreeChanges({ runner: diffFails, worktreePath: "/wt", timeoutMs: 100 })).reason).toContain(
+      "git diff failed: bad diff"
+    );
+    const lsFails = runnerFrom((request) => {
+      if (request.args?.includes("--raw")) return ok("");
+      return fail("bad ls");
+    });
+    expect((await inspectWorktreeChanges({ runner: lsFails, worktreePath: "/wt", timeoutMs: 100 })).reason).toContain(
+      "git ls-files failed: bad ls"
+    );
+  });
+
+  it("lists registered worktrees and tolerates git failure", async () => {
+    const runner = runnerFrom(() => ok("worktree /repo\nHEAD abc\nworktree /wt/r6d\n"));
+    expect(await listRegisteredWorktrees({ runner, repoPath: "/wt/r6d", timeoutMs: 100 })).toEqual([
+      "/repo",
+      "/wt/r6d"
+    ]);
+    const broken = runnerFrom(() => fail("no repo"));
+    expect(await listRegisteredWorktrees({ runner: broken, repoPath: "/wt", timeoutMs: 100 })).toBeNull();
   });
 
   it("throws when fetch, worktree add or merge fails", async () => {

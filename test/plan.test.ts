@@ -1,9 +1,16 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseBacklog } from "../src/backlog.js";
-import { PLAN_MAX_OUTPUT_TOKENS, planItem } from "../src/plan.js";
+import {
+  PLAN_MAX_OUTPUT_TOKENS,
+  listSpecDocFiles,
+  planItem,
+  referencedSpecPaths
+} from "../src/plan.js";
 import { buildRetryPrompt, deterministicTaskPrompt } from "../src/task-template.js";
 import type { BacklogItem, CrewConfig } from "../src/types.js";
-import { readFixture, scriptedBudgetModel } from "./helpers.js";
+import { readFixture, scriptedBudgetModel, withTempDir } from "./helpers.js";
 
 const config: CrewConfig = {
   productRepo: "/home/night/work/civiclevy",
@@ -34,6 +41,7 @@ describe("task template", () => {
     });
     expect(prompt).toContain("You are working in /wt/r6d");
     expect(prompt).toContain("branch night/r6d");
+    expect(prompt).toContain("Work only in your current directory; never create git worktrees or branches");
     expect(prompt).toContain("specs/registry-build-pack.md");
     expect(prompt).toContain("item R6d");
     expect(prompt).toContain("## Task: build backlog R6d (Amend the same profile)");
@@ -301,5 +309,73 @@ describe("plan step", () => {
       }
     });
     expect(thrownString.note).toContain("string failure");
+  });
+
+  it("gives the planner real spec files and retries once with missing paths", async () => {
+    await withTempDir(async (dir) => {
+      await mkdir(join(dir, "specs"), { recursive: true });
+      await mkdir(join(dir, "docs"), { recursive: true });
+      await writeFile(join(dir, "specs", "real.md"), "# Real", "utf8");
+      await writeFile(join(dir, "docs", "guide.md"), "# Guide", "utf8");
+      await writeFile(join(dir, "README.md"), "# Readme", "utf8");
+      expect(await listSpecDocFiles(dir)).toEqual(["docs/guide.md", "README.md", "specs/real.md"]);
+      expect(referencedSpecPaths("Read specs/real.md and `docs/missing.md`.")).toEqual([
+        "specs/real.md",
+        "docs/missing.md"
+      ]);
+      const r6d = (await fixtureItems()).find((item) => item.id === "R6d")!;
+      const inputs: string[] = [];
+      const instructions: string[] = [];
+      const result = await planItem({
+        item: r6d,
+        config,
+        env: { DEEPSEEK_API_KEY: "sk-test" },
+        worktreePath: dir,
+        branch: "night/r6d",
+        productRepo: config.productRepo,
+        providerFactory: () => scriptedBudgetModel([{ content: "x" }]),
+        agentRunner: async (input) => {
+          inputs.push(input.input);
+          instructions.push(input.instructions);
+          if (inputs.length === 1) return { content: "Read specs/missing.md.", costUsd: 0.01 };
+          return { content: "Read specs/real.md.", costUsd: 0.02 };
+        }
+      });
+      expect(result).toEqual({ task: "Read specs/real.md.", source: "agent", costUsd: 0.03 });
+      expect(inputs).toHaveLength(2);
+      expect(inputs[0]).toContain("- specs/real.md");
+      expect(inputs[0]).toContain("- docs/guide.md");
+      expect(inputs[1]).toContain("specs/missing.md");
+      expect(instructions[0]).toContain("work only in its current directory");
+      expect(instructions[0]).toContain("never create git worktrees or branches");
+      expect(instructions[0]).not.toContain("worktree and branch statement");
+    });
+  });
+
+  it("falls back to the template when the missing-spec retry still names missing files", async () => {
+    await withTempDir(async (dir) => {
+      await mkdir(join(dir, "specs"), { recursive: true });
+      await writeFile(join(dir, "specs", "real.md"), "# Real", "utf8");
+      const r6d = (await fixtureItems()).find((item) => item.id === "R6d")!;
+      let calls = 0;
+      const result = await planItem({
+        item: r6d,
+        config,
+        env: { DEEPSEEK_API_KEY: "sk-test" },
+        worktreePath: dir,
+        branch: "night/r6d",
+        productRepo: config.productRepo,
+        providerFactory: () => scriptedBudgetModel([{ content: "x" }]),
+        agentRunner: async () => {
+          calls += 1;
+          return { content: `Read specs/missing-${calls}.md.`, costUsd: 0.02 };
+        }
+      });
+      expect(calls).toBe(2);
+      expect(result.source).toBe("template");
+      expect(result.costUsd).toBe(0.04);
+      expect(result.note).toContain("specs/missing-2.md");
+      expect(result.task).toContain("## Task: build backlog R6d");
+    });
   });
 });

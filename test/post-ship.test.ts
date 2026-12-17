@@ -4,6 +4,7 @@ import {
   buildPostShipFixPrompt,
   evaluatePrChecks,
   parsePrChecks,
+  parseStatusCheckRollup,
   waitForPrGate,
   type PrCheck,
   type PrGateState
@@ -28,15 +29,30 @@ function check(partial: Partial<PrCheck>): PrCheck {
 }
 
 function greenCheckOutput(): CommandResult {
-  return ok(JSON.stringify([{ name: "ci", state: "SUCCESS", bucket: "pass", description: "", link: "" }]));
+  return ok(
+    JSON.stringify({
+      statusCheckRollup: [
+        { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS", title: "", detailsUrl: "" }
+      ]
+    })
+  );
 }
 
 function redCheckOutput(): CommandResult {
   return ok(
-    JSON.stringify([
-      { name: "ci", state: "FAILURE", bucket: "fail", description: "tests failed", link: "https://ci/1" },
-      { name: "lint", state: "SUCCESS", bucket: "pass", description: "", link: "" }
-    ])
+    JSON.stringify({
+      statusCheckRollup: [
+        {
+          __typename: "CheckRun",
+          name: "ci",
+          status: "COMPLETED",
+          conclusion: "FAILURE",
+          title: "tests failed",
+          detailsUrl: "https://ci/1"
+        },
+        { __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "SUCCESS", title: "", detailsUrl: "" }
+      ]
+    })
   );
 }
 
@@ -66,6 +82,49 @@ describe("post-ship check parsing", () => {
     ]);
   });
 
+  it("parses statusCheckRollup check runs and status contexts", () => {
+    expect(parseStatusCheckRollup("not json")).toBeNull();
+    expect(parseStatusCheckRollup('{"statusCheckRollup":[]}')).toEqual([]);
+    expect(parseStatusCheckRollup('{"other":1}')).toBeNull();
+    const parsed = parseStatusCheckRollup(
+      JSON.stringify({
+        statusCheckRollup: [
+          {
+            __typename: "CheckRun",
+            name: "CI",
+            status: "IN_PROGRESS",
+            conclusion: null,
+            title: "running",
+            detailsUrl: "https://ci/run"
+          },
+          {
+            __typename: "StatusContext",
+            context: "SonarCloud Code Analysis",
+            state: "SUCCESS",
+            description: "Quality Gate passed",
+            targetUrl: "https://sonar/1"
+          }
+        ]
+      })
+    );
+    expect(parsed).toEqual([
+      {
+        name: "CI",
+        state: "IN_PROGRESS",
+        bucket: "",
+        description: "running",
+        link: "https://ci/run"
+      },
+      {
+        name: "SonarCloud Code Analysis",
+        state: "SUCCESS",
+        bucket: "",
+        description: "Quality Gate passed",
+        link: "https://sonar/1"
+      }
+    ]);
+  });
+
   it("evaluates pass, fail, cancel and pending states", () => {
     expect(evaluatePrChecks([])).toEqual({ status: "pending", failed: [], pending: [] });
     expect(evaluatePrChecks([check({ bucket: "pass" }), check({ bucket: "skipping" })])).toEqual({
@@ -86,10 +145,11 @@ describe("post-ship check parsing", () => {
       check({ name: "c", state: "ERROR", bucket: "weird" }),
       check({ name: "d", state: "TIMED_OUT", bucket: "weird" }),
       check({ name: "e", state: "ACTION_REQUIRED", bucket: "weird" }),
+      check({ name: "e2", state: "STARTUP_FAILURE", bucket: "weird" }),
       check({ name: "f", state: "PENDING", bucket: "pending" })
     ]);
     expect(red.status).toBe("red");
-    expect(red.failed.map((entry) => entry.name)).toEqual(["a", "b", "c", "d", "e"]);
+    expect(red.failed.map((entry) => entry.name)).toEqual(["a", "b", "c", "d", "e", "e2"]);
     expect(red.pending.map((entry) => entry.name)).toEqual(["f"]);
     expect(evaluatePrChecks([check({ state: "IN_PROGRESS", bucket: "" })]).status).toBe("pending");
   });
@@ -101,13 +161,7 @@ describe("waiting for the post-ship gate", () => {
     const sleeper = new FakeSleeper(clock);
     const runner = runnerFrom((request: CommandRequest) => {
       expect(request.command).toBe("gh");
-      expect(request.args).toEqual([
-        "pr",
-        "checks",
-        "42",
-        "--json",
-        "name,state,bucket,description,link"
-      ]);
+      expect(request.args).toEqual(["pr", "view", "42", "--json", "statusCheckRollup"]);
       return greenCheckOutput();
     });
     const state = await waitForPrGate({
@@ -191,6 +245,8 @@ describe("waiting for the post-ship gate", () => {
       sleeper
     });
     expect(state.ciStatus).toBe("red");
+    expect(sleeper.sleeps).toEqual([]);
+    expect(state.timedOut).toBe(false);
     expect(state.failedChecks.map((entry) => entry.name)).toEqual(["ci"]);
     expect(state.sonarGate).toBe("ERROR");
     expect(state.failingConditions).toHaveLength(1);

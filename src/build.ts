@@ -62,6 +62,7 @@ export function buildTirionArgs(options: TirionArgsOptions): string[] {
 
 export interface ParsedTirionResult {
   costUsd: number;
+  outcomeStatus: string;
   exitClassification: string;
   toolCalls: unknown;
   finalText: string;
@@ -92,6 +93,7 @@ export function parseTirionResult(raw: unknown): ParsedTirionResult {
   const outcome = root.outcome !== null && typeof root.outcome === "object" ? (root.outcome as Record<string, unknown>) : {};
   return {
     costUsd: Math.round((micros / 1_000_000) * 1_000_000) / 1_000_000,
+    outcomeStatus: typeof outcome.status === "string" ? outcome.status : "",
     exitClassification: typeof root.exit_classification === "string" ? root.exit_classification : "unknown",
     toolCalls: tools.calls ?? [],
     finalText: typeof root.final_text === "string" ? root.final_text : "",
@@ -189,7 +191,9 @@ export async function buildItem(options: BuildItemOptions): Promise<BuildResult>
   const costKnown = parsed !== null && !commandResult.timedOut;
   const requestCapReached = detectRequestCapReached(parsed);
   const durationMs = Math.max(0, options.clock.now().getTime() - options.startedAt.getTime());
-  const succeeded = !commandResult.timedOut && commandResult.exitCode === 0;
+  const structuredSuccess =
+    parsed !== null && parsed.outcomeStatus === "completed" && parsed.exitClassification === "success";
+  const succeeded = !commandResult.timedOut && commandResult.exitCode === 0 && structuredSuccess;
   const status = buildStatus(commandResult, succeeded);
 
   let excerpt = "";
@@ -197,7 +201,13 @@ export async function buildItem(options: BuildItemOptions): Promise<BuildResult>
     const redactor = options.redactor ?? createRedactor();
     let raw = commandResult.stderr || commandResult.stdout || `tirion exited with code ${commandResult.exitCode}`;
     if (commandResult.timedOut) raw = `tirion timed out after ${options.timeoutSeconds}s`;
-    excerpt = extractBuildExcerpt(redactor.redactString(raw));
+    if (!commandResult.timedOut && commandResult.exitCode === 0) {
+      const summary = parsed?.finalText.trim() ?? "";
+      raw = summary !== "" ? summary : "tirion did not finish its task (missing completed/success result)";
+      excerpt = redactor.redactString(raw).trim().slice(0, 600);
+    } else {
+      excerpt = extractBuildExcerpt(redactor.redactString(raw));
+    }
   }
 
   return {
@@ -205,6 +215,7 @@ export async function buildItem(options: BuildItemOptions): Promise<BuildResult>
     exitCode: commandResult.exitCode,
     costUsd: costKnown ? (parsed?.costUsd ?? 0) : 0,
     costKnown,
+    outcomeStatus: parsed?.outcomeStatus ?? "unknown",
     exitClassification: parsed?.exitClassification ?? "unknown",
     toolCalls: parsed?.toolCalls ?? [],
     finalText: parsed?.finalText ?? "",

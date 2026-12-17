@@ -72,6 +72,31 @@ describe("pick", () => {
     ]);
   });
 
+  it("skips dependents of an item that failed or was not shipped and records the reason", () => {
+    const ledger = emptyLedger();
+    ledger.failures.A = 1;
+    ledger.lastFailureReason.A = "build produced no changes";
+    const result = pickItem({
+      items: [item("A"), item("B", ["A"]), item("C")],
+      completed: [],
+      ledger,
+      maxFailures: 2,
+      failedTonight: new Map([["A", "build produced no changes"]])
+    });
+    expect(result.picked?.id).toBe("A");
+    const none = pickItem({
+      items: [item("B", ["A"]), item("C")],
+      completed: [],
+      ledger,
+      maxFailures: 2,
+      failedTonight: new Map([["A", "build produced no changes"]])
+    });
+    expect(none.picked?.id).toBe("C");
+    expect(none.skipped).toEqual([
+      { id: "B", reason: "dependency not shipped: A (build produced no changes)" }
+    ]);
+  });
+
   it("blocks an item that failed twice and returns its reason", () => {
     const ledger = emptyLedger();
     ledger.failures.A = 2;

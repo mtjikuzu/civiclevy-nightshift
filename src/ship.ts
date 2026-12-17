@@ -2,6 +2,7 @@ import type { CommandRunner } from "./command.js";
 import type { Redactor } from "./redact.js";
 import type { SonarService } from "./sonar.js";
 import type { BacklogItem, BuildResult, VerifyResult } from "./types.js";
+import { inspectWorktreeChanges } from "./worktree.js";
 
 export interface ShipOptions {
   runner: CommandRunner;
@@ -115,6 +116,19 @@ export async function shipItem(options: ShipOptions): Promise<ShipResult> {
         commitCreated: false
       };
     }
+  }
+
+  const inspection = await inspectWorktreeChanges({ runner, worktreePath, timeoutMs });
+  if (!inspection.ok) {
+    return {
+      shipped: false,
+      existing: false,
+      prUrl: null,
+      prNumber: null,
+      sonarGate: null,
+      commitCreated: false,
+      reason: inspection.reason ?? "worktree has no shippable changes"
+    };
   }
 
   const subject = `${item.id} ${item.title}`;
