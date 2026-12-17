@@ -1,2 +1,76 @@
 # civiclevy-nightshift
-Night Shift: an unattended agent crew that builds CivicLevy overnight and leaves PRs plus a morning report (WeMakeDevs Night Shift hackathon)
+
+Night Shift is an unattended agent crew that builds CivicLevy (`~/work/civiclevy`, Go + PostgreSQL) overnight.
+Each night it picks the next backlog item, has Tirion implement it with tests, verifies the worktree, and opens a pull request plus a morning report for a person to review.
+**Nothing merges without that person.**
+
+## How a night runs
+
+For each cycle the crew appends the step outcome to the night log and checkpoints before moving on:
+
+0. **Pick** — parses the backlog from the product specs (`specs/registry-build-pack.md` section 5 R items first, then `specs/roadmap-v1.2.md` extended backlog E0 to E12; stretch S/V items are excluded), skips items completed in `config/crew.json`, already shipped in the ledger, or blocked after two failures, and picks the first item whose dependencies are done.
+1. **Plan** — turns the item into a Tirion task prompt in the style of `.ref/reg.md` using an Omega `runAgent` with DeepSeek via `chatCompletionsModel` and a per-run `spendBudget`; if the model is unavailable it falls back to the deterministic template.
+2. **Build** — creates a fresh product worktree stacked on `origin/main` plus the crew's own unmerged `night/*` branches in shipment order, records the Tirion session id, then runs Tirion headless through Omega `CommandSubagentRunner`/`LocalSandbox` with an explicit env allowlist (`PATH`, `HOME`, `DEEPSEEK_API_KEY`, `CIVICLEVY_TEST_DATABASE_URL`) and a timeout. Cost and outcome are read from the result file (`usage.turn.estimated_usd_micros`, `exit_classification`, `tools.calls`, `final_text`). Each Tirion run is capped at `tirionMaxModelRequests` model requests (default 250) with `--max-model-requests`, and a run stopped at the cap is recorded as `request_cap` and fails the attempt without a retry.
+3. **Verify** — in the worktree: `gofmt -l .` empty, `go vet ./...`, `golangci-lint run` clean, race tests against the test database, per-package coverage 85% (90% for new packages), `go.mod`/`go.sum` unchanged unless the item allows it, applied migrations byte-identical to `origin/main`, no new `nolint` or `t.Skip`.
+4. **Gate** — keep only if every check passes; otherwise one retry resumes the same Tirion session with the failure excerpts, verifies again, and on a second failure leaves the branch unpushed, records why and counts the item as failed once.
+5. **Ship** — commits (item id and title, no co-author lines), pushes `night/<item-id-lowercase>`, opens one pull request with `gh pr create` (checking first for an existing open PR), and records the SonarQube Cloud quality gate result when available.
+6. **Patrol** — when nothing is pickable or the nightly spend cap is reached, runs the product test suite on `origin/main`, records failures or flakes, fetches open SonarQube issues for main, logs a heartbeat line and sleeps until the next patrol (default 10 minutes) or clock-out.
+7. **Report** — at clock-out writes `runs/<night-date>/report.md` and `runs/<night-date>/report.html` from the saved night log only: what went wrong first, items shipped with PR links and test counts, items rolled back and why, cost per item and total, time per item, patrol findings and a "Needs you" list. The report agent may add a numeral-free opening note; every number comes from the log.
+
+Durability: the append-only log is `runs/<night-date>/events.jsonl` (every line has timestamp, step, item and outcome, with key-like values redacted), the atomic checkpoint is `state/night.json` (written after every step and safe to resume at any step), and `state/crew.pid` refuses a second concurrent crew. A crashed build resumes its recorded Tirion session with `--resume <id> --resume-existing` instead of paying twice.
+
+## Starting a night
+
+```bash
+npm install          # dependencies are already pinned in package-lock.json
+npm start            # runs until clock-out, then writes the report and exits 0
+```
+
+Clock-out comes from `NIGHT_UNTIL` (ISO time), for example `NIGHT_UNTIL=2025-05-02T06:00:00Z npm start`, or from `--hours <n>`, for example `npm start -- --hours 8`.
+`DEEPSEEK_API_KEY` comes only from the environment (never written to logs, checkpoint or reports). `GH_TOKEN`/`GITHUB_TOKEN` and `SONAR_TOKEN` are read by their tools the same way.
+
+Pick and Plan can be inspected without touching the product repo or calling a model:
+
+```bash
+npm start -- --dry-run --hours 0.01
+```
+
+Configuration lives in committed `config/crew.json`: product repo path, worktree root (`~/night/worktrees`), completed item ids (seeded with R1a to R6c), DeepSeek models, nightly/per-run budgets (default $6 per night), timeouts, patrol interval and max item failures.
+
+## Outputs
+
+- Night log: `runs/<night-date>/events.jsonl`
+- Task and retry prompt files: `runs/<night-date>/tasks/`
+- Tirion result files: `runs/<night-date>/results/`
+- Morning report: `runs/<night-date>/report.md` and `report.html`
+- Resume checkpoint: `state/night.json`
+- Pidfile: `state/crew.pid`
+
+## AI tools used
+
+- **Tirion** writes the code and tests in the product worktree (`night/<item>` branch), supervised by Omega's CLI subagent runner.
+- **Omega** (`@future-agi/omega-core`) runs the Plan and Report agents with a per-run spend budget and supervises the Tirion process.
+- **DeepSeek** models (default `deepseek-v4-flash`, base URL `https://api.deepseek.com`) back the Omega agents through `chatCompletionsModel`.
+
+## Tests and CI
+
+```bash
+npx tsc --noEmit
+npx vitest run --coverage
+```
+
+Tests use no real network or process calls: Omega scripted/fake models for the Plan and Report agents and fake command runners for Tirion, git, gh and go. Line coverage is enforced at 85% overall and per file under `src/` (except `src/main.ts` wiring), with `coverage/lcov.info` produced for SonarQube Cloud.
+
+`.github/workflows/ci.yml` runs on pull requests and pushes to main: `npm ci`, `npx tsc --noEmit`, `npx vitest run --coverage`, then the SonarQube Cloud scan with quality gate wait. Actions are pinned by commit sha; because `actions/setup-node`'s sha is not available locally, CI uses the Node 22 preinstalled on the GitHub-hosted runner.
+
+## Deployment
+
+`deploy/civiclevy-nightshift.service` is a system systemd unit (not installed by this repository). To install it:
+
+```bash
+sudo cp deploy/civiclevy-nightshift.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now civiclevy-nightshift.service
+```
+
+It runs as `User=night` / `Group=night` with `HOME=/home/night`, an explicit `PATH=/home/night/.local/bin:/usr/local/go/bin:/home/night/go/bin:/usr/local/bin:/usr/bin:/bin` so `tirion` and `golangci-lint` (`/home/night/.local/bin`), `go` and `gofmt` (`/usr/local/go/bin`) are found, `EnvironmentFile=/home/night/.config/nightwatch/deepseek.env`, `ExecStart=/usr/bin/npm start`, `KillMode=control-group`, `Restart=on-failure` and `WantedBy=multi-user.target`.

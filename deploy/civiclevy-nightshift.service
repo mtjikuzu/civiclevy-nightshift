@@ -1,0 +1,21 @@
+[Unit]
+Description=CivicLevy night shift crew
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=night
+Group=night
+WorkingDirectory=/home/night/work/civiclevy-nightshift
+Environment=HOME=/home/night
+Environment=PATH=/home/night/.local/bin:/usr/local/go/bin:/home/night/go/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/home/night/.config/nightwatch/deepseek.env
+ExecStart=/usr/bin/npm start
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,89 @@
+import type { BacklogItem, CheckResult } from "./types.js";
+
+export interface TemplateOptions {
+  worktreePath: string;
+  branch: string;
+  productRepo: string;
+}
+
+function outOfScope(description: string): string {
+  const match = /Outside scope(?: are| is)?\s+([^.]*)\./i.exec(description);
+  if (match && match[1]) return match[1].trim();
+  return "everything not named in the item's description and Given/When/Then cases";
+}
+
+function allowsGoModChanges(item: BacklogItem): boolean {
+  const text = `${item.description}\n${item.cases.join("\n")}`;
+  // Roadmap decisions allow one new dependency (CEL), added once in E0.
+  return item.id === "E0" || /\bgo\.mod\b|only new dependency|sole new dependency/i.test(text);
+}
+
+/** Deterministic Tirion task prompt in the style of the hand-run registration prompt. */
+export function deterministicTaskPrompt(item: BacklogItem, options: TemplateOptions): string {
+  const isBuildPack = item.source === "build-pack";
+  const specRead = isBuildPack
+    ? `Read ARCHITECTURE.md first and follow it. Then read specs/registry-build-pack.md sections 1 to 4 (including the domain model, state tables and rules) and, in section 5, item ${item.id}. Do NOT read anything after section 7's heading; the file's tail is out of scope.`
+    : `Read ARCHITECTURE.md first and follow it. Then read specs/roadmap-v1.2.md "Precedence" and "Extended backlog" item ${item.id}, plus the product sections it references.`;
+
+  const cases =
+    item.cases.length > 0
+      ? item.cases.map((entry, index) => `${index + 1}. ${entry}`).join("\n")
+      : "No explicit Given/When/Then bullets are listed; derive cases from the item description.";
+
+  const goModRule = allowsGoModChanges(item)
+    ? "go.mod/go.sum may change only as the item allows; record why."
+    : "go.mod/go.sum unchanged (no new dependencies).";
+
+  return `You are working in ${options.worktreePath}, a git worktree of ${options.productRepo} on branch ${options.branch}, freshly cut from origin/main. Do not commit, push, or change branches.
+
+${specRead}
+
+## Task: build backlog ${item.id} (${item.title})
+
+${item.description}
+
+Out of scope: ${outOfScope(item.description)}.
+
+Build on what exists in the repository: follow ARCHITECTURE.md, reuse the existing packages and their transaction variants instead of duplicating logic. Configured values come from the country pack, never hard-coded. Migrations are append-only: add new migrations after the latest one and never edit an applied migration.
+
+## Tests
+
+Every Given/When/Then case in ${item.id} becomes a test, exercised through the HTTP API where the case is user-facing. Check every persistent write through an independent fresh read. Use the controllable clock. Every test uses t.Parallel() and t.Context(). No mocks of the database. No skipped tests.
+
+Cases:
+${cases}
+
+## Done means
+
+All pass from ${options.worktreePath}:
+- gofmt -l . prints nothing
+- go vet ./...
+- golangci-lint run reports 0 issues
+- CGO_ENABLED=1 CIVICLEVY_REQUIRE_DB=1 CIVICLEVY_TEST_DATABASE_URL="postgres:///postgres?host=/var/run/postgresql" go test -count=1 -race -coverprofile=coverage.out ./... passes
+- go tool cover shows every package at 85% or more, and new packages at 90% or more
+- ${goModRule}
+- no applied migration under internal/store/migrations/ is edited
+- no new nolint or t.Skip
+
+No nolint, no new dependencies unless allowed. Do not download tools or compilers; if something is missing, stop and say so.
+
+## Shell rules
+
+Single unchained commands; no $(...), no pipes into interpreters, no eval, no go run, no python, no curl or wget. Never read anything under /home/night/.config, /home/night/.ssh, or credentials files.
+
+When everything is green, finish with a short summary: files added or changed, how each ${item.id} case is covered, and per-package coverage. Then stop and wait; do not start further work.
+`;
+}
+
+export function buildRetryPrompt(item: BacklogItem, checks: readonly CheckResult[]): string {
+  const failed = checks.filter((check) => !check.passed);
+  const lines = failed
+    .map((check) => `- ${check.name}: ${check.excerpt.replace(/\s+/g, " ").trim() || "failed"}`)
+    .join("\n");
+  return `Verification of ${item.id} (${item.title}) failed. Fix these failures in the existing worktree, then stop:
+
+${lines || "- verification failed with no excerpt"}
+
+Re-run the same checks locally and finish with a short summary. Do not start other work.
+`;
+}
