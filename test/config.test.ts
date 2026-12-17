@@ -68,8 +68,8 @@ describe("config", () => {
 
   it("loads the committed config file and expands home paths", async () => {
     const config = await loadConfig(join(process.cwd(), "config", "crew.json"));
-    expect(config.completedItems).toContain("R11b");
-    expect(config.completedItems).not.toContain("R11c");
+    expect(config.completedItems).toContain("R14a");
+    expect(config.completedItems).not.toContain("R14b");
     expect(config.tirionMaxModelRequests).toBe(250);
     expect(expandHome("~", "/home/n")).toBe("/home/n");
     expect(expandHome("~/night/worktrees", "/home/n")).toBe("/home/n/night/worktrees");
