@@ -1,6 +1,6 @@
 import { readFile as fsReadFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { CommandResult, CommandRunner } from "./command.js";
+import type { CommandRequest, CommandResult, CommandRunner } from "./command.js";
 import { systemClock, type Clock } from "./clock.js";
 import type { BacklogItem, CheckResult, VerifyResult } from "./types.js";
 
@@ -11,6 +11,8 @@ export const TEST_ENV: Record<string, string> = {
 };
 
 export const MIGRATIONS_DIR = "internal/store/migrations";
+
+const MARKER_PATTERN = /\bnolint\b|\bt\.Skip\b/;
 
 function shortExcerpt(result: CommandResult, fallback: string): string {
   const text = [result.stderr, result.stdout].filter((entry) => entry.trim() !== "").join("\n").trim();
@@ -37,18 +39,37 @@ export interface ParsedTestOutput {
   packages: { pkg: string; percentage: number }[];
 }
 
+function stripTestStatusPrefix(line: string): string | null {
+  if (line.startsWith("ok ") || line.startsWith("ok\t")) return line.slice(2);
+  if (line.startsWith("FAIL ") || line.startsWith("FAIL\t")) return line.slice(4);
+  return null;
+}
+
+function parsePackageCoverageLine(line: string): { pkg: string; percentage: number } | null {
+  const afterStatus = stripTestStatusPrefix(line);
+  if (afterStatus === null) return null;
+  const coverageIndex = afterStatus.indexOf("coverage:");
+  if (coverageIndex === -1) return null;
+  const trimmed = afterStatus.trimStart();
+  const pkgEnd = trimmed.search(/\s/);
+  const pkg = pkgEnd === -1 ? trimmed : trimmed.slice(0, pkgEnd);
+  if (pkg === "") return null;
+  const suffix = afterStatus.slice(coverageIndex + "coverage:".length).trimStart();
+  const percentEnd = suffix.indexOf("% of statements");
+  if (percentEnd === -1) return null;
+  const percentage = Number.parseFloat(suffix.slice(0, percentEnd).trim());
+  if (Number.isNaN(percentage)) return null;
+  return { pkg, percentage };
+}
+
 /** Parses `go test -v -coverprofile=...` output for test counts and per-package coverage. */
 export function parseTestOutput(output: string): ParsedTestOutput {
   let testCount = 0;
-  for (const line of output.split(/\r?\n/)) {
-    if (/^--- PASS: /.test(line)) testCount += 1;
-  }
   const packages: { pkg: string; percentage: number }[] = [];
-  const pattern = /^(?:ok|FAIL)\s+(\S+).*?coverage:\s+([\d.]+)% of statements/gm;
-  let match = pattern.exec(output);
-  while (match !== null) {
-    packages.push({ pkg: match[1] ?? "", percentage: Number.parseFloat(match[2] ?? "0") });
-    match = pattern.exec(output);
+  for (const line of output.split(/\r?\n/)) {
+    if (line.startsWith("--- PASS: ")) testCount += 1;
+    const parsed = parsePackageCoverageLine(line);
+    if (parsed !== null) packages.push(parsed);
   }
   return { testCount, packages };
 }
@@ -71,7 +92,8 @@ function basePackageDirs(lsTreeOutput: string): Set<string> {
     const line = rawLine.trim();
     if (!line.endsWith(".go") || line.endsWith("_test.go")) continue;
     const slash = line.lastIndexOf("/");
-    dirs.add(slash === -1 ? "." : line.slice(0, slash));
+    if (slash === -1) dirs.add(".");
+    else dirs.add(line.slice(0, slash));
   }
   return dirs;
 }
@@ -106,186 +128,283 @@ export interface VerifyOptions {
   readFile?: (path: string) => Promise<string>;
 }
 
-/** Runs every verification check in the worktree, each yielding pass/fail plus an excerpt. */
-export async function verifyWorktree(options: VerifyOptions): Promise<VerifyResult> {
-  const { runner, worktreePath, commandTimeoutMs } = options;
-  const clock = options.clock ?? systemClock;
-  const readFile = options.readFile ?? ((path: string) => fsReadFile(path, "utf8"));
-  const startedAt = clock.now().getTime();
-  const checks: CheckResult[] = [];
+function commandCheck(name: string, result: CommandResult, failureFallback: string): CheckResult {
+  if (result.exitCode === 0) return { name, passed: true, excerpt: "" };
+  return { name, passed: false, excerpt: shortExcerpt(result, failureFallback) };
+}
 
-  const gofmt = await runner.run({ command: "gofmt", args: ["-l", "."], cwd: worktreePath, timeoutMs: commandTimeoutMs });
-  checks.push({
+async function checkGofmt(runner: CommandRunner, worktreePath: string, timeoutMs: number): Promise<CheckResult> {
+  const result = await runner.run({ command: "gofmt", args: ["-l", "."], cwd: worktreePath, timeoutMs });
+  const clean = result.exitCode === 0 && result.stdout.trim() === "";
+  if (clean) return { name: "gofmt", passed: true, excerpt: "" };
+  return {
     name: "gofmt",
-    passed: gofmt.exitCode === 0 && gofmt.stdout.trim() === "",
-    excerpt:
-      gofmt.exitCode === 0 && gofmt.stdout.trim() === ""
-        ? ""
-        : shortExcerpt(gofmt, `gofmt would reformat: ${gofmt.stdout.trim()}`)
-  });
+    passed: false,
+    excerpt: shortExcerpt(result, `gofmt would reformat: ${result.stdout.trim()}`)
+  };
+}
 
-  const vet = await runner.run({ command: "go", args: ["vet", "./..."], cwd: worktreePath, timeoutMs: commandTimeoutMs });
-  checks.push({
-    name: "go vet",
-    passed: vet.exitCode === 0,
-    excerpt: vet.exitCode === 0 ? "" : shortExcerpt(vet, "go vet failed")
-  });
+async function runChecker(
+  runner: CommandRunner,
+  request: CommandRequest,
+  name: string,
+  fallback: string
+): Promise<CheckResult> {
+  const result = await runner.run(request);
+  return commandCheck(name, result, fallback);
+}
 
-  const lint = await runner.run({
-    command: "golangci-lint",
-    args: ["run"],
-    cwd: worktreePath,
-    timeoutMs: commandTimeoutMs
-  });
-  checks.push({
-    name: "golangci-lint",
-    passed: lint.exitCode === 0,
-    excerpt: lint.exitCode === 0 ? "" : shortExcerpt(lint, "golangci-lint reported issues")
-  });
+interface GoTestRun {
+  check: CheckResult;
+  parsed: ParsedTestOutput;
+}
 
-  const testResult = await runner.run({
+async function checkGoTest(runner: CommandRunner, worktreePath: string, timeoutMs: number): Promise<GoTestRun> {
+  const result = await runner.run({
     command: "go",
     args: ["test", "-count=1", "-race", "-coverprofile=coverage.out", "-v", "./..."],
     cwd: worktreePath,
     env: TEST_ENV,
-    timeoutMs: commandTimeoutMs
+    timeoutMs
   });
-  const testOutput = `${testResult.stdout}\n${testResult.stderr}`;
-  const parsedTests = parseTestOutput(testOutput);
-  checks.push({
-    name: "go test",
-    passed: testResult.exitCode === 0,
-    excerpt: testResult.exitCode === 0 ? "" : shortExcerpt(testResult, "go test failed")
-  });
+  const output = `${result.stdout}\n${result.stderr}`;
+  return {
+    check: commandCheck("go test", result, "go test failed"),
+    parsed: parseTestOutput(output)
+  };
+}
 
-  let modulePath: string | null = null;
+async function resolveModulePath(
+  worktreePath: string,
+  readFile: (path: string) => Promise<string>
+): Promise<string | null> {
   try {
-    modulePath = modulePathFromGoMod(await readFile(join(worktreePath, "go.mod")));
+    return modulePathFromGoMod(await readFile(join(worktreePath, "go.mod")));
   } catch {
-    modulePath = null;
+    return null;
   }
+}
 
+async function deriveBaseDirs(runner: CommandRunner, worktreePath: string, timeoutMs: number): Promise<Set<string>> {
   const baseTree = await runner.run({
     command: "git",
     args: ["-C", worktreePath, "ls-tree", "-r", "--name-only", "origin/main"],
-    timeoutMs: commandTimeoutMs
+    timeoutMs
   });
-  const baseDirs = baseTree.exitCode === 0 ? basePackageDirs(baseTree.stdout) : new Set<string>();
-  const coverage = evaluateCoverage(parsedTests.packages, modulePath, baseDirs);
-  const coverageExcerpt = coverage.passed
-    ? ""
-    : coverage.packages.length === 0
-      ? "no per-package coverage reported"
-      : coverage.failing
-          .map((entry) => `${entry.relativeDir} ${entry.percentage}% < ${entry.threshold}%`)
-          .join("\n")
-          .slice(0, 600);
-  checks.push({ name: "coverage", passed: coverage.passed, excerpt: coverageExcerpt });
+  if (baseTree.exitCode !== 0) return new Set<string>();
+  return basePackageDirs(baseTree.stdout);
+}
 
-  if (itemAllowsGoMod(options.item)) {
-    checks.push({ name: "go.mod/go.sum", passed: true, excerpt: "" });
-  } else {
-    const goModDiff = await runner.run({
-      command: "git",
-      args: ["-C", worktreePath, "diff", "--name-only", "origin/main", "--", "go.mod", "go.sum"],
-      timeoutMs: commandTimeoutMs
-    });
-    const changed = goModDiff.exitCode === 0 ? goModDiff.stdout.trim() : "";
-    checks.push({
+function coverageExcerpt(coverage: CoverageEvaluation): string {
+  if (coverage.passed) return "";
+  if (coverage.packages.length === 0) return "no per-package coverage reported";
+  return coverage.failing
+    .map((entry) => `${entry.relativeDir} ${entry.percentage}% < ${entry.threshold}%`)
+    .join("\n")
+    .slice(0, 600);
+}
+
+async function checkCoverage(
+  runner: CommandRunner,
+  worktreePath: string,
+  timeoutMs: number,
+  parsed: ParsedTestOutput,
+  readFile: (path: string) => Promise<string>
+): Promise<CheckResult> {
+  const modulePath = await resolveModulePath(worktreePath, readFile);
+  const baseDirs = await deriveBaseDirs(runner, worktreePath, timeoutMs);
+  const coverage = evaluateCoverage(parsed.packages, modulePath, baseDirs);
+  return { name: "coverage", passed: coverage.passed, excerpt: coverageExcerpt(coverage) };
+}
+
+async function checkGoMod(
+  runner: CommandRunner,
+  worktreePath: string,
+  timeoutMs: number,
+  item: BacklogItem
+): Promise<CheckResult> {
+  if (itemAllowsGoMod(item)) return { name: "go.mod/go.sum", passed: true, excerpt: "" };
+  const diff = await runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "diff", "--name-only", "origin/main", "--", "go.mod", "go.sum"],
+    timeoutMs
+  });
+  if (diff.exitCode !== 0) {
+    return {
       name: "go.mod/go.sum",
-      passed: goModDiff.exitCode === 0 && changed === "",
-      excerpt:
-        goModDiff.exitCode !== 0
-          ? shortExcerpt(goModDiff, "git diff go.mod/go.sum failed")
-          : changed === ""
-            ? ""
-            : `changed: ${changed.slice(0, 500)}`
-    });
+      passed: false,
+      excerpt: shortExcerpt(diff, "git diff go.mod/go.sum failed")
+    };
   }
+  const changed = diff.stdout.trim();
+  if (changed === "") return { name: "go.mod/go.sum", passed: true, excerpt: "" };
+  return { name: "go.mod/go.sum", passed: false, excerpt: `changed: ${changed.slice(0, 500)}` };
+}
 
-  const baseMigrations = await runner.run({
+function parseGitFileList(output: string): string[] {
+  return output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+}
+
+async function checkMigrations(
+  runner: CommandRunner,
+  worktreePath: string,
+  timeoutMs: number
+): Promise<CheckResult> {
+  const base = await runner.run({
     command: "git",
     args: ["-C", worktreePath, "ls-tree", "-r", "--name-only", "origin/main", "--", MIGRATIONS_DIR],
-    timeoutMs: commandTimeoutMs
+    timeoutMs
   });
-  const baseMigrationFiles =
-    baseMigrations.exitCode === 0
-      ? baseMigrations.stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter((line) => line !== "")
-      : [];
-  const changedMigrationsResult = await runner.run({
+  if (base.exitCode !== 0) {
+    return { name: "migrations", passed: false, excerpt: shortExcerpt(base, "git ls-tree migrations failed") };
+  }
+  const changedResult = await runner.run({
     command: "git",
     args: ["-C", worktreePath, "diff", "--name-only", "origin/main", "--", MIGRATIONS_DIR],
-    timeoutMs: commandTimeoutMs
+    timeoutMs
   });
-  const changedMigrations =
-    changedMigrationsResult.exitCode === 0
-      ? changedMigrationsResult.stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter((line) => line !== "")
-      : [];
-  const editedApplied = changedMigrations.filter((path) => baseMigrationFiles.includes(path));
-  checks.push({
-    name: "migrations",
-    passed: baseMigrations.exitCode === 0 && changedMigrationsResult.exitCode === 0 && editedApplied.length === 0,
-    excerpt:
-      baseMigrations.exitCode !== 0
-        ? shortExcerpt(baseMigrations, "git ls-tree migrations failed")
-        : changedMigrationsResult.exitCode !== 0
-          ? shortExcerpt(changedMigrationsResult, "git diff migrations failed")
-          : editedApplied.length > 0
-            ? `applied migrations edited: ${editedApplied.join(", ")}`
-            : ""
-  });
+  if (changedResult.exitCode !== 0) {
+    return {
+      name: "migrations",
+      passed: false,
+      excerpt: shortExcerpt(changedResult, "git diff migrations failed")
+    };
+  }
+  const baseFiles = parseGitFileList(base.stdout);
+  const editedApplied = parseGitFileList(changedResult.stdout).filter((path) => baseFiles.includes(path));
+  if (editedApplied.length > 0) {
+    return {
+      name: "migrations",
+      passed: false,
+      excerpt: `applied migrations edited: ${editedApplied.join(", ")}`
+    };
+  }
+  return { name: "migrations", passed: true, excerpt: "" };
+}
 
-  const addedMarkers: string[] = [];
+function isAddedMarkerLine(line: string): boolean {
+  return line.startsWith("+") && !line.startsWith("+++") && MARKER_PATTERN.test(line);
+}
+
+function collectDiffMarkers(diffOutput: string): string[] {
+  const markers: string[] = [];
+  for (const line of diffOutput.split(/\r?\n/)) {
+    if (isAddedMarkerLine(line)) markers.push(line.trim().slice(0, 200));
+  }
+  return markers;
+}
+
+function markersInFile(path: string, content: string): string[] {
+  const markers: string[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    if (MARKER_PATTERN.test(line)) markers.push(`${path}: ${line.trim().slice(0, 160)}`);
+  }
+  return markers;
+}
+
+async function markersInUntrackedFile(
+  worktreePath: string,
+  path: string,
+  readFile: (filePath: string) => Promise<string>
+): Promise<string[]> {
+  try {
+    return markersInFile(path, await readFile(join(worktreePath, path)));
+  } catch {
+    // A path listed by a fake runner may not exist on disk; ignore it.
+    return [];
+  }
+}
+
+async function collectUntrackedMarkers(
+  untrackedOutput: string,
+  worktreePath: string,
+  readFile: (filePath: string) => Promise<string>
+): Promise<string[]> {
+  const markers: string[] = [];
+  for (const rawPath of untrackedOutput.split(/\r?\n/)) {
+    const path = rawPath.trim();
+    if (path === "") continue;
+    markers.push(...(await markersInUntrackedFile(worktreePath, path, readFile)));
+  }
+  return markers;
+}
+
+async function checkNoNewMarkers(
+  runner: CommandRunner,
+  worktreePath: string,
+  timeoutMs: number,
+  readFile: (filePath: string) => Promise<string>
+): Promise<CheckResult> {
+  const markers: string[] = [];
   const diff = await runner.run({
     command: "git",
     args: ["-C", worktreePath, "diff", "origin/main", "--", "."],
-    timeoutMs: commandTimeoutMs
+    timeoutMs
   });
-  if (diff.exitCode === 0) {
-    for (const line of diff.stdout.split(/\r?\n/)) {
-      if (!line.startsWith("+") || line.startsWith("+++")) continue;
-      if (/\bnolint\b/.test(line) || /\bt\.Skip\b/.test(line)) {
-        addedMarkers.push(line.trim().slice(0, 200));
-      }
-    }
-  }
+  if (diff.exitCode === 0) markers.push(...collectDiffMarkers(diff.stdout));
   const untracked = await runner.run({
     command: "git",
     args: ["-C", worktreePath, "ls-files", "--others", "--exclude-standard"],
-    timeoutMs: commandTimeoutMs
+    timeoutMs
   });
   if (untracked.exitCode === 0) {
-    for (const rawPath of untracked.stdout.split(/\r?\n/)) {
-      const path = rawPath.trim();
-      if (path === "") continue;
-      try {
-        const content = await readFile(join(worktreePath, path));
-        for (const line of content.split(/\r?\n/)) {
-          if (/\bnolint\b/.test(line) || /\bt\.Skip\b/.test(line)) {
-            addedMarkers.push(`${path}: ${line.trim().slice(0, 160)}`);
-          }
-        }
-      } catch {
-        // A path listed by a fake runner may not exist on disk; ignore it.
-      }
-    }
+    markers.push(...(await collectUntrackedMarkers(untracked.stdout, worktreePath, readFile)));
   }
-  checks.push({
+  if (markers.length === 0) return { name: "nolint/t.Skip", passed: true, excerpt: "" };
+  return {
     name: "nolint/t.Skip",
-    passed: addedMarkers.length === 0,
-    excerpt: addedMarkers.length > 0 ? `new nolint or t.Skip:\n${addedMarkers.slice(0, 5).join("\n")}`.slice(0, 600) : ""
-  });
+    passed: false,
+    excerpt: `new nolint or t.Skip:\n${markers.slice(0, 5).join("\n")}`.slice(0, 600)
+  };
+}
 
+/** Runs every verification check in the worktree, each yielding pass/fail plus an excerpt. */
+export async function verifyWorktree(options: VerifyOptions): Promise<VerifyResult> {
+  const { runner, worktreePath, commandTimeoutMs, item } = options;
+  const clock = options.clock ?? systemClock;
+  const readFile = options.readFile ?? ((path: string) => fsReadFile(path, "utf8"));
+  const startedAt = clock.now().getTime();
+  const gofmtCheck = await checkGofmt(runner, worktreePath, commandTimeoutMs);
+  const vetCheck = await runChecker(
+    runner,
+    { command: "go", args: ["vet", "./..."], cwd: worktreePath, timeoutMs: commandTimeoutMs },
+    "go vet",
+    "go vet failed"
+  );
+  const lintCheck = await runChecker(
+    runner,
+    { command: "golangci-lint", args: ["run"], cwd: worktreePath, timeoutMs: commandTimeoutMs },
+    "golangci-lint",
+    "golangci-lint reported issues"
+  );
+  const tests = await checkGoTest(runner, worktreePath, commandTimeoutMs);
+  const coverageCheck = await checkCoverage(
+    runner,
+    worktreePath,
+    commandTimeoutMs,
+    tests.parsed,
+    readFile
+  );
+  const goModCheck = await checkGoMod(runner, worktreePath, commandTimeoutMs, item);
+  const migrationsCheck = await checkMigrations(runner, worktreePath, commandTimeoutMs);
+  const markersCheck = await checkNoNewMarkers(runner, worktreePath, commandTimeoutMs, readFile);
+  const checks: CheckResult[] = [
+    gofmtCheck,
+    vetCheck,
+    lintCheck,
+    tests.check,
+    coverageCheck,
+    goModCheck,
+    migrationsCheck,
+    markersCheck
+  ];
   return {
     passed: checks.every((check) => check.passed),
     checks,
-    testCount: parsedTests.testCount,
+    testCount: tests.parsed.testCount,
     durationMs: Math.max(0, clock.now().getTime() - startedAt)
   };
 }

@@ -42,7 +42,7 @@ export function scriptedBudgetModel(turns: ScriptedTurn[], id = "deepseek:test-m
 export class FakeClock implements Clock {
   constructor(private current: Date) {}
   now(): Date {
-    return new Date(this.current.getTime());
+    return new Date(this.current);
   }
   advance(ms: number): void {
     this.current = new Date(this.current.getTime() + ms);
@@ -74,6 +74,6 @@ export function fixturePath(name: string): string {
   return join(process.cwd(), "test", "fixtures", name);
 }
 
-export async function readFixture(name: string): Promise<string> {
+export function readFixture(name: string): Promise<string> {
   return readFile(fixturePath(name), "utf8");
 }

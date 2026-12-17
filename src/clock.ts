@@ -44,7 +44,7 @@ export function computeClockOut(input: ClockOutInput): Date {
   if (rawUntil) {
     const parsed = new Date(rawUntil);
     if (Number.isNaN(parsed.getTime())) {
-      throw new Error(`Invalid NIGHT_UNTIL value: ${rawUntil}`);
+      throw new TypeError(`Invalid NIGHT_UNTIL value: ${rawUntil}`);
     }
     return parsed;
   }

@@ -27,13 +27,13 @@ jobs:
         run: node --version && npm --version
 
       - name: Install
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Typecheck
-        run: npx tsc --noEmit
+        run: npm run typecheck
 
       - name: Test with coverage
-        run: npx vitest run --coverage
+        run: npm run test:coverage
 
       - name: SonarQube Cloud scan
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0

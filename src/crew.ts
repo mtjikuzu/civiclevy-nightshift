@@ -4,20 +4,29 @@ import { loadBacklogFiles } from "./backlog.js";
 import { buildItem, writeTaskFile } from "./build.js";
 import { computeClockOut, formatNightDate, type Clock, type Sleeper } from "./clock.js";
 import type { CommandRunner } from "./command.js";
-import { decideGate } from "./gate.js";
+import { decideGate, type GateDecision } from "./gate.js";
 import { buildLedgerFromNights, eventsSpendUsd, itemSpendUsd, readAllEvents } from "./ledger.js";
-import { NightLog } from "./night-log.js";
+import { NightLog, type NightLogEntry } from "./night-log.js";
 import type { AgentProviderFactory } from "./omega-agent.js";
 import { planItem, type PlanDependencies } from "./plan.js";
 import { pickItem } from "./pick.js";
 import { runPatrol } from "./patrol.js";
 import { runReportSummary, writeReportFiles, type ReportAgentRunner } from "./report.js";
 import { createRedactor, type Redactor } from "./redact.js";
-import { shipItem } from "./ship.js";
+import { shipItem, type ShipResult } from "./ship.js";
 import type { SonarService } from "./sonar.js";
 import { acquirePidfile, readCheckpoint, writeCheckpoint } from "./state.js";
 import { buildRetryPrompt } from "./task-template.js";
-import type { BacklogItem as Item, BacklogItem, Checkpoint, CrewConfig, Ledger } from "./types.js";
+import type {
+  BacklogItem as Item,
+  BacklogItem,
+  BuildResult,
+  CheckResult,
+  Checkpoint,
+  CrewConfig,
+  Ledger,
+  NightEvent
+} from "./types.js";
 import { verifyWorktree } from "./verify.js";
 import { createFreshWorktree } from "./worktree.js";
 
@@ -41,7 +50,7 @@ export interface CrewDependencies {
   redactor: Redactor;
   env: Record<string, string | undefined>;
   providerFactory?: AgentProviderFactory;
-  planAgentRunner?: PlanDependencies["agentRunner"];
+  planAgentRunner?: NonNullable<PlanDependencies["agentRunner"]>;
   reportAgentRunner?: ReportAgentRunner;
   loadBacklogImpl?: () => Promise<BacklogItem[]>;
   newSessionId?: () => string;
@@ -60,6 +69,30 @@ export interface RunCrewResult {
 }
 
 type SaveFn = (next: Checkpoint) => Promise<Checkpoint>;
+
+interface CrewRuntime {
+  deps: CrewDependencies;
+  config: CrewConfig;
+  paths: CrewPaths;
+  clock: Clock;
+  night: string;
+  runDir: string;
+  clockOut: Date;
+  log: NightLog;
+  backlog: BacklogItem[];
+  sessionIdFactory: () => string;
+  patrolIntervalMs: number;
+  checkpoint: Checkpoint;
+  save: SaveFn;
+}
+
+interface GateFailureOptions {
+  reason: string;
+  failedChecks: CheckResult[];
+  nextStep: "pick" | "patrol";
+  checkBlocked: boolean;
+  heartbeatReason: boolean;
+}
 
 function freshCheckpoint(night: string, step: Checkpoint["step"], startedAt: string, item?: Item): Checkpoint {
   return {
@@ -85,6 +118,717 @@ function failureCount(events: readonly { item: string | null; step: string; outc
   ).length;
 }
 
+function reportSummaryOrNull(checkpoint: Checkpoint): string | null {
+  const summary = checkpoint.reportSummary;
+  if (summary === undefined || summary === "") return null;
+  return summary;
+}
+
+function isShippedPrEvent(event: NightEvent): event is NightEvent & { item: string; prNumber: number } {
+  return (
+    event.step === "ship" &&
+    event.outcome === "shipped" &&
+    typeof event.item === "string" &&
+    typeof event.prNumber === "number"
+  );
+}
+
+async function loadInitialCheckpoint(paths: CrewPaths, night: string, startedAtIso: string): Promise<Checkpoint> {
+  const existing = await readCheckpoint(paths.stateFile);
+  if (existing?.night === night) return existing;
+  const fresh = freshCheckpoint(night, "pick", startedAtIso);
+  await writeCheckpoint(paths.stateFile, fresh);
+  return fresh;
+}
+
+async function resolveBacklog(deps: CrewDependencies, paths: CrewPaths): Promise<BacklogItem[]> {
+  if (deps.loadBacklogImpl) return deps.loadBacklogImpl();
+  return loadBacklogFiles({
+    productRepo: paths.productRepo,
+    fallbackDir: join(paths.repoRoot, ".ref", "product")
+  });
+}
+
+async function createCrewRuntime(
+  deps: CrewDependencies,
+  night: string,
+  runDir: string,
+  clockOut: Date,
+  initial: Checkpoint
+): Promise<CrewRuntime> {
+  const log = new NightLog(join(runDir, "events.jsonl"), deps.redactor, deps.clock);
+  const runtime: CrewRuntime = {
+    deps,
+    config: deps.config,
+    paths: deps.paths,
+    clock: deps.clock,
+    night,
+    runDir,
+    clockOut,
+    log,
+    backlog: [],
+    sessionIdFactory: deps.newSessionId ?? (() => randomUUID()),
+    patrolIntervalMs: deps.config.patrolIntervalMinutes * 60_000,
+    checkpoint: initial,
+    save: async () => initial
+  };
+  runtime.backlog = await resolveBacklog(deps, deps.paths);
+  runtime.save = async (next: Checkpoint): Promise<Checkpoint> => {
+    const updated: Checkpoint = { ...next, updatedAt: deps.clock.now().toISOString() };
+    runtime.checkpoint = updated;
+    await writeCheckpoint(deps.paths.stateFile, updated);
+    return updated;
+  };
+  return runtime;
+}
+
+async function refreshSonarGates(runtime: CrewRuntime): Promise<void> {
+  const preEvents = await runtime.log.read();
+  for (const event of preEvents) {
+    if (!isShippedPrEvent(event)) continue;
+    const gate = await runtime.deps.sonar.qualityGate(event.prNumber).catch(() => null);
+    if (typeof gate === "string") {
+      await runtime.log.append({
+        step: "ship",
+        item: event.item,
+        outcome: "sonar_gate",
+        prNumber: event.prNumber,
+        sonarGate: gate
+      });
+    }
+  }
+}
+
+async function logReportSummary(runtime: CrewRuntime, active: Checkpoint): Promise<Checkpoint> {
+  await refreshSonarGates(runtime);
+  const events = await runtime.log.read();
+  const reportStarted = runtime.clock.now();
+  const summary = await runReportSummary({
+    events,
+    night: runtime.night,
+    config: runtime.config,
+    env: runtime.deps.env,
+    providerFactory: runtime.deps.providerFactory,
+    agentRunner: runtime.deps.reportAgentRunner
+  });
+  const durationMs = Math.max(0, runtime.clock.now().getTime() - reportStarted.getTime());
+  const event: NightLogEntry = {
+    step: "report",
+    item: null,
+    outcome: summary.source,
+    costUsd: summary.costUsd,
+    durationMs
+  };
+  if (summary.note !== undefined) event.note = summary.note;
+  await runtime.log.append(event);
+  return runtime.save({
+    ...active,
+    step: "report",
+    reportLogged: true,
+    reportSummary: summary.summary ?? "",
+    reportSource: summary.source,
+    reportCostUsd: summary.costUsd
+  });
+}
+
+async function writeReportForCheckpoint(
+  runtime: CrewRuntime,
+  active: Checkpoint
+): Promise<Checkpoint> {
+  const events = await runtime.log.read();
+  const written = await writeReportFiles({
+    reportDir: runtime.runDir,
+    night: runtime.night,
+    events,
+    summary: reportSummaryOrNull(active)
+  });
+  await runtime.log.append({
+    step: "report",
+    item: null,
+    outcome: "written",
+    reportMd: written.mdPath,
+    reportHtml: written.htmlPath,
+    shipped: written.data.shipped.length,
+    totalCostUsd: written.data.totalCostUsd
+  });
+  return runtime.save({ ...active, step: "done" });
+}
+
+async function runReportStep(runtime: CrewRuntime, current: Checkpoint): Promise<Checkpoint> {
+  let active = current;
+  if (!active.reportLogged) active = await logReportSummary(runtime, active);
+  return writeReportForCheckpoint(runtime, active);
+}
+
+async function finishReportStep(runtime: CrewRuntime, current: Checkpoint): Promise<RunCrewResult> {
+  const checkpoint = await runReportStep(runtime, current);
+  return { exitCode: 0, night: runtime.night, checkpoint };
+}
+
+async function handleDoneStep(runtime: CrewRuntime): Promise<RunCrewResult> {
+  const events = await runtime.log.read();
+  await writeReportFiles({
+    reportDir: runtime.runDir,
+    night: runtime.night,
+    events,
+    summary: reportSummaryOrNull(runtime.checkpoint)
+  });
+  return { exitCode: 0, night: runtime.night, checkpoint: runtime.checkpoint };
+}
+
+function shouldStopForClockOut(runtime: CrewRuntime, current: Checkpoint): boolean {
+  if (current.step !== "pick" && current.step !== "patrol") return false;
+  return runtime.clock.now().getTime() >= runtime.clockOut.getTime();
+}
+
+async function enterReportStep(runtime: CrewRuntime, current: Checkpoint): Promise<RunCrewResult> {
+  const reportCp = await runtime.save({
+    ...freshCheckpoint(runtime.night, "report", current.startedAt),
+    reportLogged: false
+  });
+  const done = await runReportStep(runtime, reportCp);
+  return { exitCode: 0, night: runtime.night, checkpoint: done };
+}
+
+async function pickStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
+  const { config, log, paths, backlog, night } = runtime;
+  const spend = eventsSpendUsd(await log.read());
+  if (spend >= config.budgets.nightlyUsd) {
+    await log.append({
+      step: "pick",
+      item: null,
+      outcome: "spend_cap",
+      spendUsd: spend,
+      capUsd: config.budgets.nightlyUsd
+    });
+    await runtime.save(freshCheckpoint(night, "patrol", current.startedAt));
+    return;
+  }
+  const ledger = await loadLedger(paths.runsDir);
+  const result = pickItem({
+    items: backlog,
+    completed: config.completedItems,
+    ledger,
+    maxFailures: config.maxItemFailures
+  });
+  for (const blocked of result.newlyBlocked) {
+    await log.append({ step: "pick", item: blocked.id, outcome: "blocked", reason: blocked.reason });
+  }
+  if (result.picked === null) {
+    await log.append({ step: "pick", item: null, outcome: "none", skipped: result.skipped });
+    await log.heartbeat(null, {
+      phase: "pick",
+      spendUsd: spend,
+      capUsd: config.budgets.nightlyUsd
+    });
+    await runtime.save(freshCheckpoint(night, "patrol", current.startedAt));
+    return;
+  }
+  const item = result.picked;
+  await log.append({
+    step: "pick",
+    item: item.id,
+    outcome: "picked",
+    title: item.title,
+    skipped: result.skipped
+  });
+  await runtime.save({
+    ...freshCheckpoint(night, "plan", current.startedAt, item),
+    item
+  });
+}
+
+async function planStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
+  const item = current.item;
+  if (!item) throw new Error("checkpoint step plan has no item");
+  const { config, deps, clock, paths, log, night } = runtime;
+  const branch = `night/${item.id.toLowerCase()}`;
+  const worktreePath = join(paths.worktreeRoot, item.id.toLowerCase());
+  const planStarted = clock.now();
+  const planned = await planItem({
+    item,
+    config,
+    env: deps.env,
+    worktreePath,
+    branch,
+    productRepo: config.productRepo,
+    providerFactory: deps.providerFactory,
+    agentRunner: deps.planAgentRunner
+  });
+  const durationMs = Math.max(0, clock.now().getTime() - planStarted.getTime());
+  const event: NightLogEntry = {
+    step: "plan",
+    item: item.id,
+    outcome: planned.source,
+    costUsd: planned.costUsd,
+    durationMs
+  };
+  if (planned.note !== undefined) event.note = planned.note;
+  await log.append(event);
+  await runtime.save({
+    ...freshCheckpoint(night, "build", current.startedAt, item),
+    item,
+    task: planned.task,
+    planSource: planned.source,
+    planCostUsd: planned.costUsd,
+    branch,
+    worktreePath
+  });
+}
+
+interface BuildWorktree {
+  active: Checkpoint;
+  worktreePath: string;
+}
+
+async function ensureBuildWorktree(
+  runtime: CrewRuntime,
+  current: Checkpoint,
+  item: Item,
+  branch: string
+): Promise<BuildWorktree> {
+  const fallbackPath = join(runtime.paths.worktreeRoot, item.id.toLowerCase());
+  if (current.worktreeCreated === true) {
+    return { active: current, worktreePath: current.worktreePath ?? fallbackPath };
+  }
+  const ledger = await loadLedger(runtime.paths.runsDir);
+  const ledgerBranches = ledger.shippedOrder.map((id) => `night/${id.toLowerCase()}`);
+  const wtStarted = runtime.clock.now();
+  const wt = await createFreshWorktree({
+    runner: runtime.deps.runner,
+    repoPath: runtime.paths.productRepo,
+    worktreeRoot: runtime.paths.worktreeRoot,
+    itemId: item.id,
+    branch,
+    ledgerBranches,
+    timeoutMs: runtime.config.timeouts.commandSeconds * 1000
+  });
+  await runtime.log.append({
+    step: "build",
+    item: item.id,
+    outcome: "worktree_created",
+    worktreePath: wt.path,
+    branch: wt.branch,
+    mergedBranches: wt.mergedBranches,
+    durationMs: Math.max(0, runtime.clock.now().getTime() - wtStarted.getTime())
+  });
+  const active = await runtime.save({
+    ...current,
+    step: "build",
+    branch,
+    worktreePath: wt.path,
+    worktreeCreated: true
+  });
+  return { active, worktreePath: wt.path };
+}
+
+interface TirionLaunch {
+  active: Checkpoint;
+  sessionId: string;
+  alreadyLaunched: boolean;
+}
+
+async function recordSessionBeforeLaunch(
+  runtime: CrewRuntime,
+  active: Checkpoint,
+  item: Item,
+  taskFile: string,
+  resultFile: string
+): Promise<TirionLaunch> {
+  if (active.buildLaunched === true) {
+    const existingId = active.sessionId;
+    if (existingId === undefined) {
+      throw new Error("checkpoint has buildLaunched without a session id");
+    }
+    const next = await runtime.save({
+      ...active,
+      step: "build",
+      taskFile,
+      resultFile,
+      buildStartedAt: runtime.clock.now().toISOString()
+    });
+    return { active: next, sessionId: existingId, alreadyLaunched: true };
+  }
+  const sessionId = runtime.sessionIdFactory();
+  await writeTaskFile(taskFile, active.task ?? "");
+  const next = await runtime.save({
+    ...active,
+    step: "build",
+    taskFile,
+    resultFile,
+    sessionId,
+    buildLaunched: true,
+    buildStartedAt: runtime.clock.now().toISOString()
+  });
+  await runtime.log.append({
+    step: "build",
+    item: item.id,
+    outcome: "session_recorded",
+    sessionId
+  });
+  return { active: next, sessionId, alreadyLaunched: false };
+}
+
+async function logBuildEvent(
+  runtime: CrewRuntime,
+  item: Item,
+  build: BuildResult,
+  sessionId: string,
+  resumed: boolean
+): Promise<void> {
+  let outcome: string = build.status;
+  if (build.requestCapReached) outcome = "request_cap";
+  const event: NightLogEntry = {
+    step: "build",
+    item: item.id,
+    outcome,
+    maxModelRequests: build.maxModelRequests,
+    costKnown: build.costKnown,
+    durationMs: build.durationMs,
+    sessionId,
+    resumed,
+    exitClassification: build.exitClassification,
+    toolCalls: build.toolCalls
+  };
+  if (build.requestCapReached) event.count = build.maxModelRequests;
+  if (build.costKnown) event.costUsd = build.costUsd;
+  if (build.excerpt !== "") event.excerpt = build.excerpt;
+  await runtime.log.append(event);
+}
+
+async function buildStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
+  const item = current.item;
+  if (!item) throw new Error("checkpoint step build has no item");
+  const branch = current.branch ?? `night/${item.id.toLowerCase()}`;
+  const worktree = await ensureBuildWorktree(runtime, current, item, branch);
+  const active = worktree.active;
+  const taskFile = active.taskFile ?? join(runtime.runDir, "tasks", `${item.id}-task.md`);
+  const resultFile =
+    active.resultFile ?? join(runtime.runDir, "results", `${item.id}-attempt-${active.retryCount + 1}.json`);
+  const launch = await recordSessionBeforeLaunch(runtime, active, item, taskFile, resultFile);
+  let promptFile = taskFile;
+  if (launch.alreadyLaunched && launch.active.retryPromptFile) {
+    promptFile = launch.active.retryPromptFile;
+  }
+  const startedAt = new Date(launch.active.buildStartedAt ?? runtime.clock.now().toISOString());
+  const build = await buildItem({
+    runner: runtime.deps.tirionRunner,
+    worktreePath: worktree.worktreePath,
+    sessionId: launch.sessionId,
+    resume: launch.alreadyLaunched,
+    timeoutSeconds: runtime.config.timeouts.tirionSeconds,
+    maxModelRequests: runtime.config.tirionMaxModelRequests,
+    resultFile,
+    taskFile,
+    promptFile,
+    env: runtime.deps.env,
+    clock: runtime.clock,
+    startedAt
+  });
+  await logBuildEvent(runtime, item, build, launch.sessionId, launch.alreadyLaunched);
+  await runtime.save({ ...launch.active, step: "verify", buildResult: build });
+}
+
+async function verifyStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
+  const item = current.item;
+  if (!item || !current.worktreePath) throw new Error("checkpoint step verify is incomplete");
+  const verify = await verifyWorktree({
+    runner: runtime.deps.runner,
+    worktreePath: current.worktreePath,
+    commandTimeoutMs: runtime.config.timeouts.commandSeconds * 1000,
+    item,
+    clock: runtime.clock
+  });
+  await runtime.log.append({
+    step: "verify",
+    item: item.id,
+    outcome: verify.passed ? "passed" : "failed",
+    durationMs: verify.durationMs,
+    testCount: verify.testCount,
+    checks: verify.checks
+  });
+  await runtime.save({ ...current, step: "gate", verify });
+}
+
+async function recordGateFailure(
+  runtime: CrewRuntime,
+  current: Checkpoint,
+  item: Item,
+  options: GateFailureOptions
+): Promise<void> {
+  await runtime.log.append({
+    step: "gate",
+    item: item.id,
+    outcome: "failed",
+    reason: options.reason,
+    failedChecks: options.failedChecks
+  });
+  const events = await runtime.log.read();
+  if (options.checkBlocked && failureCount(events, item.id) >= runtime.config.maxItemFailures) {
+    await runtime.log.append({ step: "pick", item: item.id, outcome: "blocked", reason: options.reason });
+  }
+  const heartbeat: Record<string, unknown> = {
+    phase: "cycle_end",
+    outcome: "failed",
+    spendUsd: eventsSpendUsd(events),
+    capUsd: runtime.config.budgets.nightlyUsd
+  };
+  if (options.heartbeatReason) heartbeat.reason = options.reason;
+  await runtime.log.heartbeat(item.id, heartbeat);
+  await runtime.save(freshCheckpoint(runtime.night, options.nextStep, current.startedAt));
+}
+
+async function scheduleGateRetry(
+  runtime: CrewRuntime,
+  current: Checkpoint,
+  item: Item,
+  decision: GateDecision
+): Promise<void> {
+  const retryAttempt = current.retryCount + 1;
+  const retryPrompt = buildRetryPrompt(item, decision.failedChecks);
+  const retryPromptFile = join(runtime.runDir, "tasks", `${item.id}-retry-${retryAttempt}.md`);
+  await writeTaskFile(retryPromptFile, retryPrompt);
+  await runtime.log.append({
+    step: "gate",
+    item: item.id,
+    outcome: "retry",
+    reason: decision.reason,
+    failedChecks: decision.failedChecks
+  });
+  await runtime.save({
+    ...current,
+    step: "build",
+    retryCount: retryAttempt,
+    retryPromptFile,
+    resultFile: join(runtime.runDir, "results", `${item.id}-attempt-${retryAttempt + 1}.json`),
+    buildResult: undefined,
+    verify: undefined,
+    buildStartedAt: undefined
+  });
+}
+
+async function gateStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
+  const item = current.item;
+  const verify = current.verify;
+  if (!item || !verify) throw new Error("checkpoint step gate is incomplete");
+  const buildResult = current.buildResult;
+  if (buildResult?.requestCapReached) {
+    await recordGateFailure(runtime, current, item, {
+      reason: `stopped at the ${buildResult.maxModelRequests}-request limit`,
+      failedChecks: [],
+      nextStep: "pick",
+      checkBlocked: true,
+      heartbeatReason: true
+    });
+    return;
+  }
+  const decision = decideGate({ verify, retryCount: current.retryCount });
+  if (decision.action === "ship") {
+    await runtime.log.append({ step: "gate", item: item.id, outcome: "passed", reason: decision.reason });
+    await runtime.save({ ...current, step: "ship" });
+    return;
+  }
+  if (decision.action === "retry") {
+    const retrySpend = eventsSpendUsd(await runtime.log.read());
+    if (retrySpend >= runtime.config.budgets.nightlyUsd) {
+      await recordGateFailure(runtime, current, item, {
+        reason: "spend cap reached",
+        failedChecks: decision.failedChecks,
+        nextStep: "patrol",
+        checkBlocked: false,
+        heartbeatReason: true
+      });
+      return;
+    }
+    await scheduleGateRetry(runtime, current, item, decision);
+    return;
+  }
+  await recordGateFailure(runtime, current, item, {
+    reason: decision.reason,
+    failedChecks: decision.failedChecks,
+    nextStep: "pick",
+    checkBlocked: true,
+    heartbeatReason: false
+  });
+}
+
+function validShipCheckpoint(
+  checkpoint: Checkpoint
+): checkpoint is Checkpoint & {
+  item: Item;
+  verify: NonNullable<Checkpoint["verify"]>;
+  buildResult: NonNullable<Checkpoint["buildResult"]>;
+  sessionId: string;
+  worktreePath: string;
+  branch: string;
+} {
+  const fields = [
+    checkpoint.item,
+    checkpoint.verify,
+    checkpoint.buildResult,
+    checkpoint.sessionId,
+    checkpoint.worktreePath,
+    checkpoint.branch
+  ];
+  return fields.every((value) => value !== undefined);
+}
+
+async function logShipShipped(
+  runtime: CrewRuntime,
+  current: Checkpoint,
+  item: Item,
+  ship: ShipResult,
+  durationMs: number,
+  itemCostUsd: number,
+  itemCostKnown: boolean
+): Promise<void> {
+  await runtime.log.append({
+    step: "ship",
+    item: item.id,
+    outcome: "shipped",
+    prUrl: ship.prUrl,
+    prNumber: ship.prNumber,
+    branch: current.branch,
+    existing: ship.existing,
+    sonarGate: ship.sonarGate,
+    testCount: current.verify?.testCount ?? 0,
+    itemCostUsd,
+    itemCostKnown,
+    durationMs
+  });
+  await runtime.log.heartbeat(item.id, {
+    phase: "cycle_end",
+    outcome: "shipped",
+    spendUsd: eventsSpendUsd(await runtime.log.read()),
+    capUsd: runtime.config.budgets.nightlyUsd
+  });
+}
+
+async function logShipFailed(
+  runtime: CrewRuntime,
+  item: Item,
+  ship: ShipResult,
+  durationMs: number
+): Promise<void> {
+  const reason = ship.reason ?? "ship failed";
+  await runtime.log.append({ step: "ship", item: item.id, outcome: "failed", reason, durationMs });
+  const events = await runtime.log.read();
+  if (failureCount(events, item.id) >= runtime.config.maxItemFailures) {
+    await runtime.log.append({ step: "pick", item: item.id, outcome: "blocked", reason });
+  }
+  await runtime.log.heartbeat(item.id, {
+    phase: "cycle_end",
+    outcome: "failed",
+    spendUsd: eventsSpendUsd(events),
+    capUsd: runtime.config.budgets.nightlyUsd
+  });
+}
+
+async function shipStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
+  if (!validShipCheckpoint(current)) throw new Error("checkpoint step ship is incomplete");
+  const { item, verify, buildResult, sessionId, worktreePath, branch } = current;
+  const shipStarted = runtime.clock.now();
+  const itemEvents = await runtime.log.read();
+  const itemCostUsd = itemSpendUsd(itemEvents, item.id);
+  const itemCostKnown = !itemEvents.some((event) => event.item === item.id && event.costKnown === false);
+  const ship = await shipItem({
+    runner: runtime.deps.runner,
+    item,
+    worktreePath,
+    branch,
+    timeoutMs: runtime.config.timeouts.commandSeconds * 1000,
+    verify,
+    buildResult,
+    itemCostUsd,
+    itemCostKnown,
+    sessionId,
+    planSource: current.planSource ?? "template",
+    sonar: runtime.deps.sonar,
+    redactor: runtime.deps.redactor
+  });
+  const durationMs = Math.max(0, runtime.clock.now().getTime() - shipStarted.getTime());
+  if (ship.shipped) {
+    await logShipShipped(runtime, current, item, ship, durationMs, itemCostUsd, itemCostKnown);
+  } else {
+    await logShipFailed(runtime, item, ship, durationMs);
+  }
+  await runtime.save(freshCheckpoint(runtime.night, "pick", current.startedAt));
+}
+
+async function patrolStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
+  const patrol = await runPatrol({
+    runner: runtime.deps.runner,
+    sonar: runtime.deps.sonar,
+    repoPath: runtime.paths.productRepo,
+    worktreeRoot: runtime.paths.worktreeRoot,
+    timeoutMs: runtime.config.timeouts.commandSeconds * 1000,
+    clock: runtime.clock
+  });
+  const events = await runtime.log.read();
+  const event: NightLogEntry = {
+    step: "patrol",
+    item: null,
+    outcome: "heartbeat",
+    testOutcome: patrol.testOutcome,
+    testExcerpt: patrol.testExcerpt,
+    sonarIssues: patrol.sonarIssueCount,
+    sonarAvailable: patrol.sonarAvailable,
+    sonarIssuesDetail: patrol.sonarIssues,
+    durationMs: patrol.durationMs,
+    spendUsd: eventsSpendUsd(events),
+    capUsd: runtime.config.budgets.nightlyUsd
+  };
+  if (patrol.sonarError !== undefined) event.sonarError = patrol.sonarError;
+  await runtime.log.append(event);
+  await runtime.save({
+    ...current,
+    step: "patrol",
+    patrolRanAt: runtime.clock.now().toISOString()
+  });
+  const remainingMs = runtime.clockOut.getTime() - runtime.clock.now().getTime();
+  if (remainingMs > 0) {
+    await runtime.deps.sleeper.sleep(Math.min(runtime.patrolIntervalMs, remainingMs));
+  }
+}
+
+async function dispatchStep(runtime: CrewRuntime, current: Checkpoint): Promise<null> {
+  switch (current.step) {
+    case "pick":
+      await pickStep(runtime, current);
+      return null;
+    case "plan":
+      await planStep(runtime, current);
+      return null;
+    case "build":
+      await buildStep(runtime, current);
+      return null;
+    case "verify":
+      await verifyStep(runtime, current);
+      return null;
+    case "gate":
+      await gateStep(runtime, current);
+      return null;
+    case "ship":
+      await shipStep(runtime, current);
+      return null;
+    case "patrol":
+      await patrolStep(runtime, current);
+      return null;
+    default:
+      throw new Error(`Unknown checkpoint step: ${String(current.step)}`);
+  }
+}
+
+async function runRuntimeLoop(runtime: CrewRuntime): Promise<RunCrewResult> {
+  while (true) {
+    const current = runtime.checkpoint;
+    if (current.step === "done") return handleDoneStep(runtime);
+    if (current.step === "report") return finishReportStep(runtime, current);
+    if (shouldStopForClockOut(runtime, current)) return enterReportStep(runtime, current);
+    await dispatchStep(runtime, current);
+  }
+}
+
 /** Runs one night: pick/plan/build/verify/gate/ship cycles, patrol until clock-out, then report. */
 export async function runCrewNight(deps: CrewDependencies, options: RunCrewOptions = {}): Promise<RunCrewResult> {
   const { config, paths, clock } = deps;
@@ -97,584 +841,15 @@ export async function runCrewNight(deps: CrewDependencies, options: RunCrewOptio
     defaultHours: config.defaultHours
   });
   const runDir = join(paths.runsDir, night);
-  const log = new NightLog(join(runDir, "events.jsonl"), deps.redactor, clock);
   const pidHandle = await acquirePidfile({
     pidFile: paths.pidFile,
     pid: deps.pid ?? process.pid,
     isAlive: deps.isAlive
   });
-
   try {
-    let cp = await readCheckpoint(paths.stateFile);
-    if (!cp || cp.night !== night) {
-      cp = freshCheckpoint(night, "pick", startedNow.toISOString());
-      await writeCheckpoint(paths.stateFile, cp);
-    }
-
-    const save: SaveFn = async (next: Checkpoint): Promise<Checkpoint> => {
-      const updated: Checkpoint = { ...next, updatedAt: clock.now().toISOString() };
-      cp = updated;
-      await writeCheckpoint(paths.stateFile, updated);
-      return updated;
-    };
-
-    const backlog =
-      deps.loadBacklogImpl !== undefined
-        ? await deps.loadBacklogImpl()
-        : await loadBacklogFiles({
-            productRepo: paths.productRepo,
-            fallbackDir: join(paths.repoRoot, ".ref", "product")
-          });
-    const sessionIdFactory = deps.newSessionId ?? (() => randomUUID());
-    const patrolIntervalMs = config.patrolIntervalMinutes * 60_000;
-
-    const runReportStep = async (current: Checkpoint): Promise<Checkpoint> => {
-      let active = current;
-      if (!active.reportLogged) {
-        // Refresh the SonarQube gate for PRs shipped during the night before writing the report.
-        const preEvents = await log.read();
-        for (const event of preEvents) {
-          if (
-            event.step === "ship" &&
-            event.outcome === "shipped" &&
-            typeof event.item === "string" &&
-            typeof event.prNumber === "number"
-          ) {
-            const gate = await deps.sonar.qualityGate(event.prNumber).catch(() => null);
-            if (typeof gate === "string") {
-              await log.append({
-                step: "ship",
-                item: event.item,
-                outcome: "sonar_gate",
-                prNumber: event.prNumber,
-                sonarGate: gate
-              });
-            }
-          }
-        }
-        const events = await log.read();
-        const reportStarted = clock.now();
-        const summary = await runReportSummary({
-          events,
-          night,
-          config,
-          env: deps.env,
-          providerFactory: deps.providerFactory,
-          agentRunner: deps.reportAgentRunner
-        });
-        const durationMs = Math.max(0, clock.now().getTime() - reportStarted.getTime());
-        await log.append({
-          step: "report",
-          item: null,
-          outcome: summary.source,
-          costUsd: summary.costUsd,
-          durationMs,
-          ...(summary.note !== undefined ? { note: summary.note } : {})
-        });
-        active = await save({
-          ...active,
-          step: "report",
-          reportLogged: true,
-          reportSummary: summary.summary ?? "",
-          reportSource: summary.source,
-          reportCostUsd: summary.costUsd
-        });
-      }
-      const events = await log.read();
-      const written = await writeReportFiles({
-        reportDir: runDir,
-        night,
-        events,
-        summary: active.reportSummary && active.reportSummary !== "" ? active.reportSummary : null
-      });
-      await log.append({
-        step: "report",
-        item: null,
-        outcome: "written",
-        reportMd: written.mdPath,
-        reportHtml: written.htmlPath,
-        shipped: written.data.shipped.length,
-        totalCostUsd: written.data.totalCostUsd
-      });
-      return save({ ...active, step: "done" });
-    };
-
-    while (true) {
-      const current = cp;
-
-      if (current.step === "done") {
-        const events = await log.read();
-        await writeReportFiles({
-          reportDir: runDir,
-          night,
-          events,
-          summary: current.reportSummary && current.reportSummary !== "" ? current.reportSummary : null
-        });
-        return { exitCode: 0, night, checkpoint: current };
-      }
-
-      if (current.step === "report") {
-        const done = await runReportStep(current);
-        return { exitCode: 0, night, checkpoint: done };
-      }
-
-      if (
-        (current.step === "pick" || current.step === "patrol") &&
-        clock.now().getTime() >= clockOut.getTime()
-      ) {
-        const reportCp = await save({ ...freshCheckpoint(night, "report", current.startedAt), reportLogged: false });
-        const done = await runReportStep(reportCp);
-        return { exitCode: 0, night, checkpoint: done };
-      }
-
-      switch (current.step) {
-        case "pick": {
-          const spend = eventsSpendUsd(await log.read());
-          if (spend >= config.budgets.nightlyUsd) {
-            await log.append({
-              step: "pick",
-              item: null,
-              outcome: "spend_cap",
-              spendUsd: spend,
-              capUsd: config.budgets.nightlyUsd
-            });
-            await save(freshCheckpoint(night, "patrol", current.startedAt));
-            continue;
-          }
-          const ledger = await loadLedger(paths.runsDir);
-          const result = pickItem({
-            items: backlog,
-            completed: config.completedItems,
-            ledger,
-            maxFailures: config.maxItemFailures
-          });
-          for (const blocked of result.newlyBlocked) {
-            await log.append({
-              step: "pick",
-              item: blocked.id,
-              outcome: "blocked",
-              reason: blocked.reason
-            });
-          }
-          if (result.picked === null) {
-            await log.append({
-              step: "pick",
-              item: null,
-              outcome: "none",
-              skipped: result.skipped
-            });
-            await log.heartbeat(null, {
-              phase: "pick",
-              spendUsd: spend,
-              capUsd: config.budgets.nightlyUsd
-            });
-            await save(freshCheckpoint(night, "patrol", current.startedAt));
-            continue;
-          }
-          const item = result.picked;
-          await log.append({
-            step: "pick",
-            item: item.id,
-            outcome: "picked",
-            title: item.title,
-            skipped: result.skipped
-          });
-          await save({
-            ...freshCheckpoint(night, "plan", current.startedAt, item),
-            item
-          });
-          continue;
-        }
-
-        case "plan": {
-          const item = current.item;
-          if (!item) throw new Error("checkpoint step plan has no item");
-          const branch = `night/${item.id.toLowerCase()}`;
-          const worktreePath = join(paths.worktreeRoot, item.id.toLowerCase());
-          const planStarted = clock.now();
-          const planned = await planItem({
-            item,
-            config,
-            env: deps.env,
-            worktreePath,
-            branch,
-            productRepo: config.productRepo,
-            providerFactory: deps.providerFactory,
-            agentRunner: deps.planAgentRunner
-          });
-          const durationMs = Math.max(0, clock.now().getTime() - planStarted.getTime());
-          await log.append({
-            step: "plan",
-            item: item.id,
-            outcome: planned.source,
-            costUsd: planned.costUsd,
-            durationMs,
-            ...(planned.note !== undefined ? { note: planned.note } : {})
-          });
-          await save({
-            ...freshCheckpoint(night, "build", current.startedAt, item),
-            item,
-            task: planned.task,
-            planSource: planned.source,
-            planCostUsd: planned.costUsd,
-            branch,
-            worktreePath
-          });
-          continue;
-        }
-
-        case "build": {
-          const item = current.item;
-          if (!item) throw new Error("checkpoint step build has no item");
-          const branch = current.branch ?? `night/${item.id.toLowerCase()}`;
-          let active = current;
-          let worktreePath = active.worktreePath ?? join(paths.worktreeRoot, item.id.toLowerCase());
-
-          if (active.worktreeCreated !== true) {
-            const ledger = await loadLedger(paths.runsDir);
-            const ledgerBranches = ledger.shippedOrder.map((id) => `night/${id.toLowerCase()}`);
-            const wtStarted = clock.now();
-            const wt = await createFreshWorktree({
-              runner: deps.runner,
-              repoPath: paths.productRepo,
-              worktreeRoot: paths.worktreeRoot,
-              itemId: item.id,
-              branch,
-              ledgerBranches,
-              timeoutMs: config.timeouts.commandSeconds * 1000
-            });
-            worktreePath = wt.path;
-            await log.append({
-              step: "build",
-              item: item.id,
-              outcome: "worktree_created",
-              worktreePath: wt.path,
-              branch: wt.branch,
-              mergedBranches: wt.mergedBranches,
-              durationMs: Math.max(0, clock.now().getTime() - wtStarted.getTime())
-            });
-            active = await save({
-              ...active,
-              step: "build",
-              branch,
-              worktreePath,
-              worktreeCreated: true
-            });
-          }
-
-          const taskFile = active.taskFile ?? join(runDir, "tasks", `${item.id}-task.md`);
-          const resultFile =
-            active.resultFile ?? join(runDir, "results", `${item.id}-attempt-${active.retryCount + 1}.json`);
-          const taskContent = active.task ?? "";
-          const alreadyLaunched = active.buildLaunched === true;
-          let sessionId = active.sessionId;
-
-          if (!alreadyLaunched) {
-            sessionId = sessionIdFactory();
-            await writeTaskFile(taskFile, taskContent);
-            active = await save({
-              ...active,
-              step: "build",
-              taskFile,
-              resultFile,
-              sessionId,
-              buildLaunched: true,
-              buildStartedAt: clock.now().toISOString()
-            });
-            await log.append({
-              step: "build",
-              item: item.id,
-              outcome: "session_recorded",
-              sessionId
-            });
-          } else {
-            if (sessionId === undefined) {
-              throw new Error("checkpoint has buildLaunched without a session id");
-            }
-            active = await save({
-              ...active,
-              step: "build",
-              taskFile,
-              resultFile,
-              buildStartedAt: clock.now().toISOString()
-            });
-          }
-
-          const promptFile = alreadyLaunched && active.retryPromptFile ? active.retryPromptFile : taskFile;
-          const startedAt = new Date(active.buildStartedAt ?? clock.now().toISOString());
-          const build = await buildItem({
-            runner: deps.tirionRunner,
-            worktreePath,
-            sessionId,
-            resume: alreadyLaunched,
-            timeoutSeconds: config.timeouts.tirionSeconds,
-            maxModelRequests: config.tirionMaxModelRequests,
-            resultFile,
-            taskFile,
-            promptFile,
-            env: deps.env,
-            clock,
-            startedAt
-          });
-          await log.append({
-            step: "build",
-            item: item.id,
-            outcome: build.requestCapReached ? "request_cap" : build.status,
-            maxModelRequests: build.maxModelRequests,
-            ...(build.requestCapReached ? { count: build.maxModelRequests } : {}),
-            ...(build.costKnown ? { costUsd: build.costUsd } : {}),
-            costKnown: build.costKnown,
-            durationMs: build.durationMs,
-            sessionId,
-            resumed: alreadyLaunched,
-            exitClassification: build.exitClassification,
-            toolCalls: build.toolCalls,
-            ...(build.excerpt !== "" ? { excerpt: build.excerpt } : {})
-          });
-          await save({ ...active, step: "verify", buildResult: build });
-          continue;
-        }
-
-        case "verify": {
-          const item = current.item;
-          if (!item || !current.worktreePath) throw new Error("checkpoint step verify is incomplete");
-          const verify = await verifyWorktree({
-            runner: deps.runner,
-            worktreePath: current.worktreePath,
-            commandTimeoutMs: config.timeouts.commandSeconds * 1000,
-            item,
-            clock
-          });
-          await log.append({
-            step: "verify",
-            item: item.id,
-            outcome: verify.passed ? "passed" : "failed",
-            durationMs: verify.durationMs,
-            testCount: verify.testCount,
-            checks: verify.checks
-          });
-          await save({ ...current, step: "gate", verify });
-          continue;
-        }
-
-        case "gate": {
-          const item = current.item;
-          const verify = current.verify;
-          if (!item || !verify) throw new Error("checkpoint step gate is incomplete");
-          if (current.buildResult?.requestCapReached) {
-            // Stopped at the model-request cap: a failed attempt, never a same-session retry.
-            const reason = `stopped at the ${current.buildResult.maxModelRequests}-request limit`;
-            await log.append({ step: "gate", item: item.id, outcome: "failed", reason, failedChecks: [] });
-            const events = await log.read();
-            if (failureCount(events, item.id) >= config.maxItemFailures) {
-              await log.append({ step: "pick", item: item.id, outcome: "blocked", reason });
-            }
-            await log.heartbeat(item.id, {
-              phase: "cycle_end",
-              outcome: "failed",
-              reason,
-              spendUsd: eventsSpendUsd(events),
-              capUsd: config.budgets.nightlyUsd
-            });
-            await save(freshCheckpoint(night, "pick", current.startedAt));
-            continue;
-          }
-          const decision = decideGate({ verify, retryCount: current.retryCount });
-          if (decision.action === "ship") {
-            await log.append({ step: "gate", item: item.id, outcome: "passed", reason: decision.reason });
-            await save({ ...current, step: "ship" });
-            continue;
-          }
-          if (decision.action === "retry") {
-            const retryEvents = await log.read();
-            const retrySpend = eventsSpendUsd(retryEvents);
-            if (retrySpend >= config.budgets.nightlyUsd) {
-              // Spend cap reached before the retry: record the failure and go straight to patrol.
-              await log.append({
-                step: "gate",
-                item: item.id,
-                outcome: "failed",
-                reason: "spend cap reached",
-                failedChecks: decision.failedChecks
-              });
-              await log.heartbeat(item.id, {
-                phase: "cycle_end",
-                outcome: "failed",
-                reason: "spend cap reached",
-                spendUsd: retrySpend,
-                capUsd: config.budgets.nightlyUsd
-              });
-              await save(freshCheckpoint(night, "patrol", current.startedAt));
-              continue;
-            }
-            const retryAttempt = current.retryCount + 1;
-            const retryPrompt = buildRetryPrompt(item, decision.failedChecks);
-            const retryPromptFile = join(runDir, "tasks", `${item.id}-retry-${retryAttempt}.md`);
-            await writeTaskFile(retryPromptFile, retryPrompt);
-            await log.append({
-              step: "gate",
-              item: item.id,
-              outcome: "retry",
-              reason: decision.reason,
-              failedChecks: decision.failedChecks
-            });
-            await save({
-              ...current,
-              step: "build",
-              retryCount: retryAttempt,
-              retryPromptFile,
-              resultFile: join(runDir, "results", `${item.id}-attempt-${retryAttempt + 1}.json`),
-              buildResult: undefined,
-              verify: undefined,
-              buildStartedAt: undefined
-            });
-            continue;
-          }
-          // Still failing after the one retry: leave the branch unpushed and record the failure.
-          await log.append({
-            step: "gate",
-            item: item.id,
-            outcome: "failed",
-            reason: decision.reason,
-            failedChecks: decision.failedChecks
-          });
-          const events = await log.read();
-          if (failureCount(events, item.id) >= config.maxItemFailures) {
-            await log.append({ step: "pick", item: item.id, outcome: "blocked", reason: decision.reason });
-          }
-          await log.heartbeat(item.id, {
-            phase: "cycle_end",
-            outcome: "failed",
-            spendUsd: eventsSpendUsd(events),
-            capUsd: config.budgets.nightlyUsd
-          });
-          await save(freshCheckpoint(night, "pick", current.startedAt));
-          continue;
-        }
-
-        case "ship": {
-          const item = current.item;
-          if (
-            !item ||
-            !current.verify ||
-            !current.buildResult ||
-            !current.sessionId ||
-            !current.worktreePath ||
-            !current.branch
-          ) {
-            throw new Error("checkpoint step ship is incomplete");
-          }
-          const shipStarted = clock.now();
-          const itemEvents = await log.read();
-          const itemCostUsd = itemSpendUsd(itemEvents, item.id);
-          const itemCostKnown = !itemEvents.some(
-            (event) => event.item === item.id && event.costKnown === false
-          );
-          const ship = await shipItem({
-            runner: deps.runner,
-            item,
-            worktreePath: current.worktreePath,
-            branch: current.branch,
-            timeoutMs: config.timeouts.commandSeconds * 1000,
-            verify: current.verify,
-            buildResult: current.buildResult,
-            itemCostUsd,
-            itemCostKnown,
-            sessionId: current.sessionId,
-            planSource: current.planSource ?? "template",
-            sonar: deps.sonar,
-            redactor: deps.redactor
-          });
-          const durationMs = Math.max(0, clock.now().getTime() - shipStarted.getTime());
-          if (ship.shipped) {
-            await log.append({
-              step: "ship",
-              item: item.id,
-              outcome: "shipped",
-              prUrl: ship.prUrl,
-              prNumber: ship.prNumber,
-              branch: current.branch,
-              existing: ship.existing,
-              sonarGate: ship.sonarGate,
-              testCount: current.verify.testCount,
-              itemCostUsd,
-              itemCostKnown,
-              durationMs
-            });
-            await log.heartbeat(item.id, {
-              phase: "cycle_end",
-              outcome: "shipped",
-              spendUsd: eventsSpendUsd(await log.read()),
-              capUsd: config.budgets.nightlyUsd
-            });
-          } else {
-            await log.append({
-              step: "ship",
-              item: item.id,
-              outcome: "failed",
-              reason: ship.reason ?? "ship failed",
-              durationMs
-            });
-            const events = await log.read();
-            if (failureCount(events, item.id) >= config.maxItemFailures) {
-              await log.append({
-                step: "pick",
-                item: item.id,
-                outcome: "blocked",
-                reason: ship.reason ?? "ship failed"
-              });
-            }
-            await log.heartbeat(item.id, {
-              phase: "cycle_end",
-              outcome: "failed",
-              spendUsd: eventsSpendUsd(events),
-              capUsd: config.budgets.nightlyUsd
-            });
-          }
-          await save(freshCheckpoint(night, "pick", current.startedAt));
-          continue;
-        }
-
-        case "patrol": {
-          const patrol = await runPatrol({
-            runner: deps.runner,
-            sonar: deps.sonar,
-            repoPath: paths.productRepo,
-            worktreeRoot: paths.worktreeRoot,
-            timeoutMs: config.timeouts.commandSeconds * 1000,
-            clock
-          });
-          const events = await log.read();
-          await log.append({
-            step: "patrol",
-            item: null,
-            outcome: "heartbeat",
-            testOutcome: patrol.testOutcome,
-            testExcerpt: patrol.testExcerpt,
-            sonarIssues: patrol.sonarIssueCount,
-            sonarAvailable: patrol.sonarAvailable,
-            sonarIssuesDetail: patrol.sonarIssues,
-            ...(patrol.sonarError !== undefined ? { sonarError: patrol.sonarError } : {}),
-            durationMs: patrol.durationMs,
-            spendUsd: eventsSpendUsd(events),
-            capUsd: config.budgets.nightlyUsd
-          });
-          await save({
-            ...current,
-            step: "patrol",
-            patrolRanAt: clock.now().toISOString()
-          });
-          const remainingMs = clockOut.getTime() - clock.now().getTime();
-          if (remainingMs > 0) {
-            await deps.sleeper.sleep(Math.min(patrolIntervalMs, remainingMs));
-          }
-          continue;
-        }
-
-        default:
-          throw new Error(`Unknown checkpoint step: ${String((current as Checkpoint).step)}`);
-      }
-    }
+    const initial = await loadInitialCheckpoint(paths, night, startedNow.toISOString());
+    const runtime = await createCrewRuntime(deps, night, runDir, clockOut, initial);
+    return await runRuntimeLoop(runtime);
   } finally {
     await pidHandle.release();
   }

@@ -55,13 +55,13 @@ Configuration lives in committed `config/crew.json`: product repo path, worktree
 ## Tests and CI
 
 ```bash
-npx tsc --noEmit
-npx vitest run --coverage
+npm run typecheck
+npm run test:coverage
 ```
 
 Tests use no real network or process calls: Omega scripted/fake models for the Plan and Report agents and fake command runners for Tirion, git, gh and go. Line coverage is enforced at 85% overall and per file under `src/` (except `src/main.ts` wiring), with `coverage/lcov.info` produced for SonarQube Cloud.
 
-`.github/workflows/ci.yml` runs on pull requests and pushes to main: `npm ci`, `npx tsc --noEmit`, `npx vitest run --coverage`, then the SonarQube Cloud scan with quality gate wait. Actions are pinned by commit sha; because `actions/setup-node`'s sha is not available locally, CI uses the Node 22 preinstalled on the GitHub-hosted runner.
+`.github/workflows/ci.yml` runs on pull requests and pushes to main: `npm ci --ignore-scripts`, `npm run typecheck`, `npm run test:coverage`, then the SonarQube Cloud scan with quality gate wait. Actions are pinned by commit sha; because `actions/setup-node`'s sha is not available locally, CI uses the Node 22 preinstalled on the GitHub-hosted runner.
 
 ## Deployment
 

@@ -119,7 +119,7 @@ describe("backlog parsing", () => {
       "/missing-product/specs/roadmap-v1.2.md",
       "/fallback/roadmap-v1.2.md"
     ]);
-    expect(fallbackItems.length).toBe(items.length);
+    expect(fallbackItems).toHaveLength(items.length);
   });
 
   it("throws when neither the product file nor the fallback can be read", async () => {

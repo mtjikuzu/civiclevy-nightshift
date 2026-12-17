@@ -111,6 +111,16 @@ export async function readTirionResultFile(
   }
 }
 
+function buildStatus(
+  commandResult: { timedOut: boolean; cancelled?: boolean },
+  succeeded: boolean
+): BuildResult["status"] {
+  if (commandResult.timedOut) return "timed_out";
+  if (commandResult.cancelled === true) return "cancelled";
+  if (succeeded) return "succeeded";
+  return "failed";
+}
+
 export async function writeTaskFile(filePath: string, content: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   await writeFile(filePath, content, "utf8");
@@ -159,13 +169,7 @@ export async function buildItem(options: BuildItemOptions): Promise<BuildResult>
   const requestCapReached = detectRequestCapReached(parsed);
   const durationMs = Math.max(0, options.clock.now().getTime() - options.startedAt.getTime());
   const succeeded = !commandResult.timedOut && commandResult.exitCode === 0;
-  const status = commandResult.timedOut
-    ? "timed_out"
-    : commandResult.cancelled === true
-      ? "cancelled"
-      : succeeded
-        ? "succeeded"
-        : "failed";
+  const status = buildStatus(commandResult, succeeded);
 
   let excerpt = "";
   if (!succeeded) {

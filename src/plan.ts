@@ -1,6 +1,5 @@
 import type { ModelProvider } from "@future-agi/omega-core";
 import {
-  DEFAULT_PRICE_TABLE_ENTRY,
   createDeepSeekProvider,
   runOmegaAgentTask,
   type AgentProviderFactory
@@ -94,4 +93,4 @@ export async function planItem(deps: PlanDependencies): Promise<PlanResult> {
   }
 }
 
-export { DEFAULT_PRICE_TABLE_ENTRY };
+export { DEFAULT_PRICE_TABLE_ENTRY } from "./omega-agent.js";

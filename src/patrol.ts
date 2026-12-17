@@ -23,6 +23,11 @@ export interface PatrolResult {
   durationMs: number;
 }
 
+interface PatrolTests {
+  testOutcome: "passed" | "failed" | "flaky";
+  testExcerpt: string;
+}
+
 function excerpt(parts: readonly string[]): string {
   return parts
     .join("\n")
@@ -30,14 +35,39 @@ function excerpt(parts: readonly string[]): string {
     .slice(0, 500);
 }
 
-/** Runs the product's test suite on origin/main and fetches open SonarQube issues. */
-export async function runPatrol(options: PatrolOptions): Promise<PatrolResult> {
-  const startedAt = options.clock.now().getTime();
-  const patrolPath = join(options.worktreeRoot, "patrol-main");
+async function runPatrolTests(options: PatrolOptions, patrolPath: string): Promise<PatrolTests> {
+  const testArgs = ["test", "-count=1", "-race", "./..."];
+  const first = await options.runner.run({
+    command: "go",
+    args: testArgs,
+    cwd: patrolPath,
+    env: TEST_ENV,
+    timeoutMs: options.timeoutMs
+  });
+  if (first.exitCode === 0) return { testOutcome: "passed", testExcerpt: "" };
+  const second = await options.runner.run({
+    command: "go",
+    args: testArgs,
+    cwd: patrolPath,
+    env: TEST_ENV,
+    timeoutMs: options.timeoutMs
+  });
+  if (second.exitCode === 0) {
+    return {
+      testOutcome: "flaky",
+      testExcerpt: excerpt([first.stderr, first.stdout, "passed on the second run"])
+    };
+  }
+  return {
+    testOutcome: "failed",
+    testExcerpt: excerpt([first.stderr, first.stdout, second.stderr, second.stdout])
+  };
+}
 
-  let testOutcome: PatrolResult["testOutcome"] = "passed";
-  let testExcerpt = "";
-
+async function preparePatrolWorktree(
+  options: PatrolOptions,
+  patrolPath: string
+): Promise<{ ready: boolean; testExcerpt: string }> {
   const fetch = await options.runner.run({
     command: "git",
     args: ["-C", options.repoPath, "fetch", "origin"],
@@ -53,47 +83,41 @@ export async function runPatrol(options: PatrolOptions): Promise<PatrolResult> {
     args: ["-C", options.repoPath, "worktree", "add", "--force", "--detach", patrolPath, "origin/main"],
     timeoutMs: options.timeoutMs
   });
-
   if (fetch.exitCode !== 0 || add.exitCode !== 0) {
-    testOutcome = "failed";
-    testExcerpt = excerpt([fetch.stderr, fetch.stdout, add.stderr, add.stdout, "could not prepare patrol worktree"]);
-  } else {
-    const testArgs = ["test", "-count=1", "-race", "./..."];
-    const first = await options.runner.run({
-      command: "go",
-      args: testArgs,
-      cwd: patrolPath,
-      env: TEST_ENV,
-      timeoutMs: options.timeoutMs
-    });
-    if (first.exitCode === 0) {
-      testOutcome = "passed";
-    } else {
-      const second = await options.runner.run({
-        command: "go",
-        args: testArgs,
-        cwd: patrolPath,
-        env: TEST_ENV,
-        timeoutMs: options.timeoutMs
-      });
-      if (second.exitCode === 0) {
-        testOutcome = "flaky";
-        testExcerpt = excerpt([first.stderr, first.stdout, "passed on the second run"]);
-      } else {
-        testOutcome = "failed";
-        testExcerpt = excerpt([first.stderr, first.stdout, second.stderr, second.stdout]);
-      }
-    }
+    return {
+      ready: false,
+      testExcerpt: excerpt([
+        fetch.stderr,
+        fetch.stdout,
+        add.stderr,
+        add.stdout,
+        "could not prepare patrol worktree"
+      ])
+    };
   }
+  return { ready: true, testExcerpt: "" };
+}
+
+/** Runs the product's test suite on origin/main and fetches open SonarQube issues. */
+export async function runPatrol(options: PatrolOptions): Promise<PatrolResult> {
+  const startedAt = options.clock.now().getTime();
+  const patrolPath = join(options.worktreeRoot, "patrol-main");
+  const prepared = await preparePatrolWorktree(options, patrolPath);
+  let tests: PatrolTests;
+  if (prepared.ready) tests = await runPatrolTests(options, patrolPath);
+  else tests = { testOutcome: "failed", testExcerpt: prepared.testExcerpt };
 
   const issues = await options.sonar.openIssues();
-  return {
-    testOutcome,
-    testExcerpt,
+  let sonarIssueCount: number | null = null;
+  if (issues.available) sonarIssueCount = issues.count;
+  const result: PatrolResult = {
+    testOutcome: tests.testOutcome,
+    testExcerpt: tests.testExcerpt,
     sonarAvailable: issues.available,
-    sonarIssueCount: issues.available ? issues.count : null,
+    sonarIssueCount,
     sonarIssues: issues.issues,
-    ...(issues.error !== undefined ? { sonarError: issues.error } : {}),
     durationMs: Math.max(0, options.clock.now().getTime() - startedAt)
   };
+  if (issues.error !== undefined) result.sonarError = issues.error;
+  return result;
 }

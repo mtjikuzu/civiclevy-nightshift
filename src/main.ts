@@ -75,8 +75,10 @@ async function main(): Promise<void> {
   process.exitCode = result.exitCode;
 }
 
-main().catch((error: unknown) => {
+try {
+  await main();
+} catch (error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`crew: ${message}\n`);
   process.exitCode = 1;
-});
+}

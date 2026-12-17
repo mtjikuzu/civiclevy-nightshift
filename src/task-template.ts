@@ -6,10 +6,28 @@ export interface TemplateOptions {
   productRepo: string;
 }
 
+const DEFAULT_OUT_OF_SCOPE = "everything not named in the item's description and Given/When/Then cases";
+
+function stripScopeLead(rest: string): string {
+  const trimmed = rest.trimStart();
+  const lower = trimmed.toLowerCase();
+  let remaining = trimmed;
+  if (lower.startsWith("are ")) remaining = trimmed.slice(4);
+  else if (lower.startsWith("is ")) remaining = trimmed.slice(3);
+  return remaining.trimStart();
+}
+
 function outOfScope(description: string): string {
-  const match = /Outside scope(?: are| is)?\s+([^.]*)\./i.exec(description);
-  if (match && match[1]) return match[1].trim();
-  return "everything not named in the item's description and Given/When/Then cases";
+  const lower = description.toLowerCase();
+  const marker = lower.indexOf("outside scope");
+  if (marker === -1) return DEFAULT_OUT_OF_SCOPE;
+  const rest = description.slice(marker + "outside scope".length);
+  const text = stripScopeLead(rest);
+  const dot = text.indexOf(".");
+  const value = dot === -1 ? text : text.slice(0, dot);
+  const trimmed = value.trim();
+  if (trimmed === "") return DEFAULT_OUT_OF_SCOPE;
+  return trimmed;
 }
 
 function allowsGoModChanges(item: BacklogItem): boolean {

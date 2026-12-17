@@ -101,7 +101,7 @@ export async function readAllEvents(runsDir: string): Promise<NightLogEvents[]> 
   } catch {
     return [];
   }
-  const nights = entries.filter((name) => /^\d{4}-\d{2}-\d{2}$/.test(name)).sort();
+  const nights = entries.filter((name) => /^\d{4}-\d{2}-\d{2}$/.test(name)).sort((a, b) => a.localeCompare(b));
   const result: NightLogEvents[] = [];
   for (const night of nights) {
     try {

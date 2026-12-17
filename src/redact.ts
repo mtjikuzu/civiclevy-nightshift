@@ -3,12 +3,12 @@ const REDACTED = "[REDACTED]";
 const SECRET_PATTERNS: readonly { pattern: RegExp; replace: (match: string, ...groups: string[]) => string }[] = [
   { pattern: /sk-[A-Za-z0-9_-]{12,}/g, replace: () => REDACTED },
   { pattern: /gh[pousr]_[A-Za-z0-9]{16,}/g, replace: () => REDACTED },
-  { pattern: /github_pat_[A-Za-z0-9_]{20,}/g, replace: () => REDACTED },
+  { pattern: /github_pat_\w{20,}/g, replace: () => REDACTED },
   { pattern: /AKIA[0-9A-Z]{16}/g, replace: () => REDACTED },
   { pattern: /xox[baprs]-[A-Za-z0-9-]{10,}/g, replace: () => REDACTED },
-  { pattern: /(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*/gi, replace: (_m, prefix = "") => `${prefix}${REDACTED}` },
+  { pattern: /(bearer\s+)[a-z0-9._~+/-]{8,}=*/gi, replace: (_m, prefix = "") => `${prefix}${REDACTED}` },
   {
-    pattern: /((?:api[_-]?key|token|secret|password)\s*[:=]\s*)["']?[A-Za-z0-9._~+/-]{8,}["']?/gi,
+    pattern: /((?:api[_-]?key|token|secret|password)\s*[:=]\s*)["']?[a-z0-9._~+/-]{8,}["']?/gi,
     replace: (_m, prefix = "") => `${prefix}${REDACTED}`
   }
 ];
