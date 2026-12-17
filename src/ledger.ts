@@ -14,6 +14,15 @@ function asNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+const BUILD_FAILURE_OUTCOMES = new Set(["failed", "timed_out", "request_cap", "cancelled"]);
+
+/** True for an event that records a failed item attempt. */
+export function isItemFailureEvent(event: { step: string; outcome: string }): boolean {
+  if (event.step === "build") return BUILD_FAILURE_OUTCOMES.has(event.outcome);
+  if (event.step === "gate" || event.step === "ship") return event.outcome === "failed";
+  return false;
+}
+
 export function applyEvent(ledger: Ledger, event: NightEvent, night: string): void {
   const item = event.item;
   if (!item) return;
@@ -32,9 +41,10 @@ export function applyEvent(ledger: Ledger, event: NightEvent, night: string): vo
       ledger.shipped[item] = entry;
       ledger.shippedOrder.push(item);
     }
-  } else if ((event.step === "gate" || event.step === "ship") && event.outcome === "failed") {
+  } else if (isItemFailureEvent(event)) {
     ledger.failures[item] = (ledger.failures[item] ?? 0) + 1;
-    ledger.lastFailureReason[item] = asString(event.reason, "verification failed");
+    const fallback = event.step === "build" ? "build failed" : "verification failed";
+    ledger.lastFailureReason[item] = asString(event.reason, fallback);
   } else if (event.outcome === "blocked") {
     ledger.blocked[item] = asString(event.reason, ledger.lastFailureReason[item] ?? "failed twice");
   }

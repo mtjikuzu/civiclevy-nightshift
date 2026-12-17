@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isItemFailureEvent } from "./ledger.js";
 import { createDeepSeekProvider, runOmegaAgentTask, type AgentProviderFactory } from "./omega-agent.js";
 import type { NightEvent, CrewConfig } from "./types.js";
 
@@ -90,11 +91,7 @@ function isShippedEvent(event: NightEvent): event is NightEvent & { item: string
 }
 
 function isFailedAttemptEvent(event: NightEvent): event is NightEvent & { item: string } {
-  return (
-    (event.step === "gate" || event.step === "ship") &&
-    event.outcome === "failed" &&
-    typeof event.item === "string"
-  );
+  return typeof event.item === "string" && isItemFailureEvent(event);
 }
 
 function isBlockedEvent(event: NightEvent): event is NightEvent & { item: string } {

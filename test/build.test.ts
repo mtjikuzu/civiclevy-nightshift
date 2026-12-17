@@ -6,6 +6,7 @@ import {
   buildTirionArgs,
   buildTirionEnv,
   detectRequestCapReached,
+  extractBuildExcerpt,
   parseTirionResult,
   readTirionResultFile,
   writeTaskFile
@@ -304,6 +305,46 @@ describe("tirion build step", () => {
         expect(build.costUsd).toBe(0);
         expect(build.requestCapReached).toBe(false);
       }
+    });
+  });
+
+  it("prefers error lines over warning noise and otherwise keeps the tail", () => {
+    const warning = "settings warning: unused key\n".repeat(40);
+    expect(extractBuildExcerpt(`${warning}error: real failure`)).toBe("error: real failure");
+    expect(extractBuildExcerpt(`${warning}error: first\ntirion: failed second`)).toBe(
+      "error: first\ntirion: failed second"
+    );
+    const noErrorLine = `${warning}last line`;
+    const excerpt = extractBuildExcerpt(noErrorLine);
+    expect(excerpt).toHaveLength(600);
+    expect(excerpt.endsWith("last line")).toBe(true);
+    expect(excerpt.startsWith("settings warning")).toBe(false);
+  });
+
+  it("redacts secrets in a failed build excerpt", async () => {
+    await withTempDir(async (dir) => {
+      const taskFile = join(dir, "task.md");
+      await writeTaskFile(taskFile, "TASK");
+      const build = await buildItem({
+        runner: runnerFrom(() => ({
+          exitCode: 1,
+          stdout: "",
+          stderr: "warning\nerror: key sk-abcdefghijklmnop rejected",
+          timedOut: false
+        })),
+        worktreePath: "/wt",
+        sessionId: "s",
+        resume: false,
+        timeoutSeconds: 5,
+        maxModelRequests: 5,
+        resultFile: join(dir, "missing.json"),
+        taskFile,
+        promptFile: taskFile,
+        env: {},
+        clock: { now: () => new Date("2025-05-01T22:00:00.000Z") },
+        startedAt: new Date("2025-05-01T22:00:00.000Z")
+      });
+      expect(build.excerpt).toBe("error: key [REDACTED] rejected");
     });
   });
 

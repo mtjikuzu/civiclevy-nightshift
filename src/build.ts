@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { CommandRunner } from "./command.js";
 import type { Clock } from "./clock.js";
+import { createRedactor, type Redactor } from "./redact.js";
 import type { BuildResult } from "./types.js";
 
 export const TIRION_ENV_ALLOWLIST = [
@@ -121,6 +122,24 @@ function buildStatus(
   return "failed";
 }
 
+function isPreferredErrorLine(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.startsWith("error:") || trimmed.startsWith("tirion: failed");
+}
+
+/**
+ * Picks the useful part of a failed build's output: lines that start with
+ * "error:" or "tirion: failed" when present, otherwise the last 600 characters.
+ */
+export function extractBuildExcerpt(raw: string): string {
+  const preferred = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => isPreferredErrorLine(line));
+  if (preferred.length > 0) return preferred.join("\n").slice(0, 600);
+  return raw.trim().slice(-600);
+}
+
 export async function writeTaskFile(filePath: string, content: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   await writeFile(filePath, content, "utf8");
@@ -140,6 +159,7 @@ export interface BuildItemOptions {
   clock: Clock;
   startedAt: Date;
   readResultFile?: (filePath: string) => Promise<ParsedTirionResult | null>;
+  redactor?: Redactor;
 }
 
 /** Runs Tirion headless in the worktree and reads its result file. */
@@ -173,11 +193,10 @@ export async function buildItem(options: BuildItemOptions): Promise<BuildResult>
 
   let excerpt = "";
   if (!succeeded) {
-    const raw =
-      commandResult.timedOut
-        ? `tirion timed out after ${options.timeoutSeconds}s`
-        : commandResult.stderr || commandResult.stdout || `tirion exited with code ${commandResult.exitCode}`;
-    excerpt = raw.trim().slice(0, 600);
+    const redactor = options.redactor ?? createRedactor();
+    let raw = commandResult.stderr || commandResult.stdout || `tirion exited with code ${commandResult.exitCode}`;
+    if (commandResult.timedOut) raw = `tirion timed out after ${options.timeoutSeconds}s`;
+    excerpt = extractBuildExcerpt(redactor.redactString(raw));
   }
 
   return {

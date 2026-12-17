@@ -99,3 +99,41 @@ export async function createFreshWorktree(options: WorktreeOptions): Promise<Wor
 
   return { path, branch, base, mergedBranches };
 }
+
+export interface WorktreeChangesOptions {
+  runner: CommandRunner;
+  worktreePath: string;
+  timeoutMs: number;
+  base?: string;
+}
+
+/** True when the worktree has uncommitted changes or commits ahead of the base branch. */
+export async function worktreeHasChanges(options: WorktreeChangesOptions): Promise<boolean> {
+  const { runner, worktreePath, timeoutMs } = options;
+  const base = options.base ?? "origin/main";
+  const status = await runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "status", "--porcelain"],
+    timeoutMs
+  });
+  if (status.exitCode !== 0) return true;
+  if (status.stdout.trim() !== "") return true;
+
+  const revList = await runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "rev-list", "--count", `${base}..HEAD`],
+    timeoutMs
+  });
+  if (revList.exitCode === 0) {
+    const count = Number.parseInt(revList.stdout.trim(), 10);
+    if (Number.isFinite(count)) return count > 0;
+  }
+
+  const diff = await runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "diff", "--name-only", base],
+    timeoutMs
+  });
+  if (diff.exitCode !== 0) return true;
+  return diff.stdout.trim() !== "";
+}

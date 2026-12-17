@@ -5,7 +5,7 @@ import { buildItem, writeTaskFile } from "./build.js";
 import { computeClockOut, formatNightDate, type Clock, type Sleeper } from "./clock.js";
 import type { CommandRunner } from "./command.js";
 import { decideGate, type GateDecision } from "./gate.js";
-import { buildLedgerFromNights, eventsSpendUsd, itemSpendUsd, readAllEvents } from "./ledger.js";
+import { buildLedgerFromNights, eventsSpendUsd, isItemFailureEvent, itemSpendUsd, readAllEvents } from "./ledger.js";
 import { NightLog, type NightLogEntry } from "./night-log.js";
 import type { AgentProviderFactory } from "./omega-agent.js";
 import { planItem, type PlanDependencies } from "./plan.js";
@@ -28,7 +28,7 @@ import type {
   NightEvent
 } from "./types.js";
 import { verifyWorktree } from "./verify.js";
-import { createFreshWorktree } from "./worktree.js";
+import { createFreshWorktree, worktreeHasChanges } from "./worktree.js";
 
 export interface CrewPaths {
   repoRoot: string;
@@ -110,12 +110,7 @@ async function loadLedger(runsDir: string): Promise<Ledger> {
 }
 
 function failureCount(events: readonly { item: string | null; step: string; outcome: string }[], itemId: string): number {
-  return events.filter(
-    (event) =>
-      event.item === itemId &&
-      (event.step === "gate" || event.step === "ship") &&
-      event.outcome === "failed"
-  ).length;
+  return events.filter((event) => event.item === itemId && isItemFailureEvent(event)).length;
 }
 
 function reportSummaryOrNull(checkpoint: Checkpoint): string | null {
@@ -474,7 +469,8 @@ async function logBuildEvent(
   item: Item,
   build: BuildResult,
   sessionId: string,
-  resumed: boolean
+  resumed: boolean,
+  reason: string | null
 ): Promise<void> {
   let outcome: string = build.status;
   if (build.requestCapReached) outcome = "request_cap";
@@ -493,7 +489,37 @@ async function logBuildEvent(
   if (build.requestCapReached) event.count = build.maxModelRequests;
   if (build.costKnown) event.costUsd = build.costUsd;
   if (build.excerpt !== "") event.excerpt = build.excerpt;
+  if (reason !== null && reason !== "") event.reason = reason;
   await runtime.log.append(event);
+}
+
+function buildFailureReason(build: BuildResult): string | null {
+  if (build.requestCapReached) return `stopped at the ${build.maxModelRequests}-request limit`;
+  if (build.status === "succeeded") return null;
+  if (build.excerpt !== "") return build.excerpt;
+  if (build.status === "timed_out") return "tirion timed out";
+  if (build.status === "cancelled") return "tirion cancelled";
+  return `tirion exited with code ${build.exitCode}`;
+}
+
+async function recordBuildFailure(
+  runtime: CrewRuntime,
+  current: Checkpoint,
+  item: Item,
+  reason: string
+): Promise<void> {
+  const events = await runtime.log.read();
+  if (failureCount(events, item.id) >= runtime.config.maxItemFailures) {
+    await runtime.log.append({ step: "pick", item: item.id, outcome: "blocked", reason });
+  }
+  await runtime.log.heartbeat(item.id, {
+    phase: "cycle_end",
+    outcome: "failed",
+    spendUsd: eventsSpendUsd(events),
+    capUsd: runtime.config.budgets.nightlyUsd,
+    reason
+  });
+  await runtime.save(freshCheckpoint(runtime.night, "pick", current.startedAt));
 }
 
 async function buildStep(runtime: CrewRuntime, current: Checkpoint): Promise<void> {
@@ -511,7 +537,7 @@ async function buildStep(runtime: CrewRuntime, current: Checkpoint): Promise<voi
     promptFile = launch.active.retryPromptFile;
   }
   const startedAt = new Date(launch.active.buildStartedAt ?? runtime.clock.now().toISOString());
-  const build = await buildItem({
+  let build = await buildItem({
     runner: runtime.deps.tirionRunner,
     worktreePath: worktree.worktreePath,
     sessionId: launch.sessionId,
@@ -523,9 +549,26 @@ async function buildStep(runtime: CrewRuntime, current: Checkpoint): Promise<voi
     promptFile,
     env: runtime.deps.env,
     clock: runtime.clock,
-    startedAt
+    startedAt,
+    redactor: runtime.deps.redactor
   });
-  await logBuildEvent(runtime, item, build, launch.sessionId, launch.alreadyLaunched);
+  let failureReason = buildFailureReason(build);
+  if (failureReason === null) {
+    const changed = await worktreeHasChanges({
+      runner: runtime.deps.runner,
+      worktreePath: worktree.worktreePath,
+      timeoutMs: runtime.config.timeouts.commandSeconds * 1000
+    });
+    if (!changed) {
+      build = { ...build, status: "failed", excerpt: "build produced no changes" };
+      failureReason = "build produced no changes";
+    }
+  }
+  await logBuildEvent(runtime, item, build, launch.sessionId, launch.alreadyLaunched, failureReason);
+  if (failureReason !== null) {
+    await recordBuildFailure(runtime, current, item, failureReason);
+    return;
+  }
   await runtime.save({ ...launch.active, step: "verify", buildResult: build });
 }
 
