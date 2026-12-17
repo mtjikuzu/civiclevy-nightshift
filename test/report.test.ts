@@ -167,6 +167,102 @@ describe("report data from the saved log", () => {
     expect(html).not.toContain("$0.0000");
   });
 
+  it("normalizes patrol timestamps to CAT and reports post-ship fix rounds and final gates", () => {
+    const postShipEvents: NightEvent[] = [
+      ...events,
+      {
+        ts: "2025-05-01T22:10:00.000+02:00",
+        step: "ship",
+        item: "R6d",
+        outcome: "fix_round",
+        round: 1,
+        trigger: "ci_and_sonar",
+        result: "pushed",
+        pushed: true,
+        costUsd: 0.42,
+        failedChecks: [
+          { name: "ci", state: "FAILURE", bucket: "fail", description: "tests failed" },
+          { name: "lint", bucket: "fail" },
+          { state: "FAILURE" },
+          "ignored"
+        ]
+      },
+      {
+        ts: "2025-05-01T22:11:00.000+02:00",
+        step: "ship",
+        item: "R6d",
+        outcome: "final_gate",
+        prNumber: 12,
+        ciStatus: "red",
+        sonarGate: "ERROR",
+        rounds: 1,
+        timedOut: false,
+        failedChecks: [{ name: "ci", state: "FAILURE", bucket: "fail" }]
+      },
+      {
+        ts: "2025-05-01T22:12:00.000+02:00",
+        step: "ship",
+        item: "R6d",
+        outcome: "final_gate",
+        prNumber: 12,
+        ciStatus: "pending",
+        rounds: 0,
+        timedOut: true,
+        failedChecks: "not-an-array"
+      }
+    ];
+    const data = buildReportData(postShipEvents, "2025-05-01");
+    expect(data.patrolFindings[0]?.ts).toBe("2025-05-02T00:00:08.000+02:00");
+    expect(data.fixRounds).toEqual([
+      {
+        itemId: "R6d",
+        round: 1,
+        trigger: "ci_and_sonar",
+        result: "pushed",
+        pushed: true,
+        costUsd: 0.42,
+        failedChecks: "ci: FAILURE (tests failed), lint: fail, check: FAILURE"
+      }
+    ]);
+    expect(data.finalGates).toEqual([
+      {
+        itemId: "R6d",
+        sonarGate: "ERROR",
+        ciStatus: "red",
+        rounds: 1,
+        timedOut: false,
+        failedChecks: "ci: FAILURE"
+      },
+      {
+        itemId: "R6d",
+        sonarGate: null,
+        ciStatus: "pending",
+        rounds: 0,
+        timedOut: true,
+        failedChecks: ""
+      }
+    ]);
+    expect(data.needsYou).toContain("CI checks for R6d are still red after 1 fix round(s): ci: FAILURE");
+    expect(data.needsYou).toContain("Post-ship checks for R6d timed out while pending");
+
+    const markdown = renderReportMarkdown(data, null);
+    expect(markdown).toContain("## Post-ship checks");
+    expect(markdown).toContain(
+      "- R6d fix round 1: ci_and_sonar -> pushed — cost: $0.4200 — failing checks: ci: FAILURE (tests failed), lint: fail, check: FAILURE"
+    );
+    expect(markdown).toContain(
+      "- R6d final gate: CI red; SonarQube ERROR; fix rounds 1 — failing checks: ci: FAILURE"
+    );
+    expect(markdown).toContain("R6d final gate: CI pending; SonarQube unavailable; fix rounds 0 (timed out)");
+    expect(markdown).toContain("2025-05-02T00:00:08.000+02:00");
+    expect(markdown).not.toContain("2025-05-01T22:00:08Z");
+
+    const html = renderReportHtml(data, null);
+    expect(html).toContain("<h2>Post-ship checks</h2>");
+    expect(html).toContain("R6d fix round 1: ci_and_sonar &rarr; pushed — cost: $0.4200");
+    expect(html).toContain("R6d final gate: CI red; SonarQube ERROR; fix rounds 1");
+  });
+
   it("lists request-cap stops under what went wrong", () => {
     const capEvents: NightEvent[] = [
       {

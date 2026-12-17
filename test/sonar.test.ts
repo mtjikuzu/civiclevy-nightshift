@@ -4,7 +4,9 @@ import {
   createSonarService,
   openIssuesUrl,
   parseOpenIssues,
+  parseQualityGateDetails,
   parseQualityGateStatus,
+  pullRequestIssuesUrl,
   qualityGateUrl
 } from "../src/sonar.js";
 
@@ -16,6 +18,55 @@ describe("sonar client", () => {
     expect(openIssuesUrl()).toBe(
       "https://sonarcloud.io/api/issues/search?componentKeys=mtjikuzu_civiclevy&resolved=false"
     );
+    expect(pullRequestIssuesUrl(12)).toBe(
+      "https://sonarcloud.io/api/issues/search?componentKeys=mtjikuzu_civiclevy&resolved=false&pullRequest=12"
+    );
+  });
+
+  it("parses quality gate conditions defensively", () => {
+    expect(parseQualityGateDetails(null)).toEqual({ status: null, conditions: [] });
+    expect(parseQualityGateDetails({ projectStatus: "weird" })).toEqual({ status: null, conditions: [] });
+    expect(parseQualityGateDetails({ projectStatus: { restrictions: [] } })).toEqual({ status: null, conditions: [] });
+    expect(
+      parseQualityGateDetails({
+        projectStatus: {
+          status: "ERROR",
+          conditions: [
+            null,
+            {
+              metricKey: "new_coverage",
+              status: "ERROR",
+              actualValue: 70,
+              comparator: "LT",
+              errorThreshold: "80"
+            },
+            { metricKey: "bugs", status: "OK" }
+          ]
+        }
+      })
+    ).toEqual({
+      status: "ERROR",
+      conditions: [
+        {
+          metricKey: "new_coverage",
+          status: "ERROR",
+          actualValue: "70",
+          comparator: "LT",
+          errorThreshold: "80"
+        },
+        {
+          metricKey: "bugs",
+          status: "OK",
+          actualValue: null,
+          comparator: null,
+          errorThreshold: null
+        }
+      ]
+    });
+    expect(parseQualityGateDetails({ projectStatus: { conditions: [{}] } })).toEqual({
+      status: null,
+      conditions: [{ metricKey: "", status: "UNKNOWN", actualValue: null, comparator: null, errorThreshold: null }]
+    });
   });
 
   it("parses quality gate and issues payloads defensively", () => {
@@ -89,6 +140,49 @@ describe("sonar client", () => {
       }
     });
     expect((await stringError.openIssues()).error).toBe("plain failure");
+  });
+
+  it("fetches quality gate details and pull request issues", async () => {
+    const urls: string[] = [];
+    const service = createSonarService({
+      fetchJson: async (url) => {
+        urls.push(url);
+        if (url.includes("qualitygates")) {
+          return {
+            projectStatus: {
+              status: "ERROR",
+              conditions: [{ metricKey: "duplications", status: "ERROR", actualValue: "5", errorThreshold: "3" }]
+            }
+          };
+        }
+        return { total: 1, issues: [{ key: "pr1", message: "PR bug", severity: "MAJOR" }] };
+      }
+    });
+    expect(await service.qualityGateDetails!(9)).toEqual({
+      status: "ERROR",
+      conditions: [
+        {
+          metricKey: "duplications",
+          status: "ERROR",
+          actualValue: "5",
+          comparator: null,
+          errorThreshold: "3"
+        }
+      ]
+    });
+    expect(await service.pullRequestIssues!(9)).toEqual({
+      available: true,
+      count: 1,
+      issues: [{ key: "pr1", message: "PR bug", severity: "MAJOR" }]
+    });
+    expect(urls).toEqual([qualityGateUrl(9), pullRequestIssuesUrl(9)]);
+
+    const failing = createSonarService({
+      fetchJson: async () => {
+        throw new Error("offline");
+      }
+    });
+    expect(await failing.qualityGateDetails!(9)).toEqual({ status: null, conditions: [] });
   });
 
   it("uses the default fetch implementation when none is injected", async () => {

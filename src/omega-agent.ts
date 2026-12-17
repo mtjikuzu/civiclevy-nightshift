@@ -38,16 +38,22 @@ export interface OmegaAgentTaskInput {
   input: string;
   provider: ModelProvider;
   maxRunUsd: number;
+  maxOutputTokens?: number;
 }
 
 export interface OmegaAgentTaskResult {
   content: string;
   costUsd: number;
+  truncated?: boolean;
 }
 
 /** Runs one Omega agent with a per-run spend budget and reads its settled cost. */
 export async function runOmegaAgentTask(input: OmegaAgentTaskInput): Promise<OmegaAgentTaskResult> {
   const trace = new InMemoryTraceSink();
+  const run =
+    input.maxOutputTokens !== undefined
+      ? { modelSettings: { maxOutputTokens: input.maxOutputTokens } }
+      : undefined;
   const output = await runAgent(
     {
       name: input.name,
@@ -61,8 +67,10 @@ export async function runOmegaAgentTask(input: OmegaAgentTaskInput): Promise<Ome
       trace,
       spendBudget: {
         maxRunUsd: input.maxRunUsd,
-        priceTable: { [input.provider.id]: DEFAULT_PRICE_TABLE_ENTRY }
-      }
+        priceTable: { [input.provider.id]: DEFAULT_PRICE_TABLE_ENTRY },
+        ...(input.maxOutputTokens !== undefined ? { reserveOutputTokens: input.maxOutputTokens } : {})
+      },
+      ...(run !== undefined ? { run } : {})
     }
   );
 
@@ -83,5 +91,13 @@ export async function runOmegaAgentTask(input: OmegaAgentTaskInput): Promise<Ome
           .map((part) => ("text" in part && typeof part.text === "string" ? part.text : ""))
           .join("");
 
-  return { content, costUsd: Math.round(costUsd * 1_000_000) / 1_000_000 };
+  const truncated =
+    output.outputTruncation !== undefined ||
+    output.truncated === true ||
+    output.truncation !== undefined;
+  return {
+    content,
+    costUsd: Math.round(costUsd * 1_000_000) / 1_000_000,
+    ...(truncated ? { truncated: true } : {})
+  };
 }

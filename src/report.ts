@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { catIsoFromTimestamp } from "./clock.js";
 import { isItemFailureEvent } from "./ledger.js";
 import { createDeepSeekProvider, runOmegaAgentTask, type AgentProviderFactory } from "./omega-agent.js";
 import type { NightEvent, CrewConfig } from "./types.js";
@@ -24,10 +25,31 @@ export interface ReportPatrolFinding {
   sonarIssueCount: number | null;
 }
 
+export interface ReportFixRound {
+  itemId: string;
+  round: number;
+  trigger: string;
+  result: string;
+  pushed: boolean;
+  costUsd: number | null;
+  failedChecks: string;
+}
+
+export interface ReportFinalGate {
+  itemId: string;
+  sonarGate: string | null;
+  ciStatus: string | null;
+  rounds: number;
+  timedOut: boolean;
+  failedChecks: string;
+}
+
 export interface ReportData {
   night: string;
   firstProblem: string;
   shipped: ReportShipped[];
+  fixRounds: ReportFixRound[];
+  finalGates: ReportFinalGate[];
   rolledBack: { itemId: string; reason: string }[];
   costPerItem: { itemId: string; costUsd: number; costKnown: boolean }[];
   costUnavailable: { itemId: string; reason: string }[];
@@ -191,12 +213,77 @@ function collectGateReasons(events: readonly NightEvent[]): GateReasons {
   return { rolledBackReasons, blockedReasons };
 }
 
+function describeFailedChecks(value: unknown): string {
+  if (!Array.isArray(value)) return "";
+  const parts: string[] = [];
+  for (const raw of value) {
+    if (raw === null || typeof raw !== "object") continue;
+    const entry = raw as Record<string, unknown>;
+    const name = typeof entry.name === "string" && entry.name !== "" ? entry.name : "check";
+    const state =
+      typeof entry.state === "string" && entry.state !== ""
+        ? entry.state
+        : typeof entry.bucket === "string" && entry.bucket !== ""
+          ? entry.bucket
+          : "failed";
+    const description = typeof entry.description === "string" && entry.description !== "" ? ` (${entry.description})` : "";
+    parts.push(`${name}: ${state}${description}`);
+  }
+  return parts.join(", ");
+}
+
+function collectFixRounds(events: readonly NightEvent[]): ReportFixRound[] {
+  const rounds: ReportFixRound[] = [];
+  for (const event of events) {
+    if (event.step !== "ship" || event.outcome !== "fix_round" || typeof event.item !== "string") continue;
+    rounds.push({
+      itemId: event.item,
+      round: numberFieldOr(event, "round", 0),
+      trigger: stringField(event, "trigger") ?? "unknown",
+      result: stringField(event, "result") ?? "unknown",
+      pushed: event.pushed === true,
+      costUsd: optionalNumberField(event, "costUsd"),
+      failedChecks: describeFailedChecks(event.failedChecks)
+    });
+  }
+  return rounds;
+}
+
+function collectFinalGates(events: readonly NightEvent[]): ReportFinalGate[] {
+  const gates: ReportFinalGate[] = [];
+  for (const event of events) {
+    if (event.step !== "ship" || event.outcome !== "final_gate" || typeof event.item !== "string") continue;
+    gates.push({
+      itemId: event.item,
+      sonarGate: stringField(event, "sonarGate"),
+      ciStatus: stringField(event, "ciStatus"),
+      rounds: numberFieldOr(event, "rounds", 0),
+      timedOut: event.timedOut === true,
+      failedChecks: describeFailedChecks(event.failedChecks)
+    });
+  }
+  return gates;
+}
+
+function postShipNeedsYou(gates: readonly ReportFinalGate[]): string[] {
+  const needs: string[] = [];
+  for (const gate of gates) {
+    if (gate.ciStatus === "red") {
+      const suffix = gate.failedChecks !== "" ? `: ${gate.failedChecks}` : "";
+      needs.push(`CI checks for ${gate.itemId} are still red after ${gate.rounds} fix round(s)${suffix}`);
+    } else if (gate.timedOut && (gate.ciStatus === "pending" || gate.sonarGate === null)) {
+      needs.push(`Post-ship checks for ${gate.itemId} timed out while pending`);
+    }
+  }
+  return needs;
+}
+
 function collectPatrolFindings(events: readonly NightEvent[]): ReportPatrolFinding[] {
   const findings: ReportPatrolFinding[] = [];
   for (const event of events) {
     if (event.step !== "patrol" || event.outcome !== "heartbeat") continue;
     findings.push({
-      ts: event.ts,
+      ts: catIsoFromTimestamp(event.ts),
       testOutcome: stringField(event, "testOutcome") ?? "unknown",
       excerpt: stringField(event, "testExcerpt") ?? "",
       sonarIssueCount: optionalNumberField(event, "sonarIssues")
@@ -281,6 +368,8 @@ export function buildReportData(events: readonly NightEvent[], night: string): R
   const stats = collectEventStats(events);
   const sonarGates = collectSonarGates(events);
   const shipped = collectShipped(events, stats, sonarGates);
+  const fixRounds = collectFixRounds(events);
+  const finalGates = collectFinalGates(events);
   const reasons = collectGateReasons(events);
   const shippedIds = new Set(shipped.map((entry) => entry.itemId));
   const rolledBack = [...reasons.rolledBackReasons.entries()]
@@ -297,6 +386,7 @@ export function buildReportData(events: readonly NightEvent[], night: string): R
   const patrolFindings = collectPatrolFindings(events);
   const needsYou = [
     ...shippedNeedsYou(shipped),
+    ...postShipNeedsYou(finalGates),
     ...costUnavailable.map((entry) => `Cost unavailable for ${entry.itemId}: ${entry.reason}`),
     ...requestCaps.map((entry) => `Item ${entry.itemId} stopped at the ${entry.count}-request limit`),
     ...rolledBack.map((entry) => `Item ${entry.itemId} failed verification; branch left unpushed (${entry.reason})`),
@@ -308,6 +398,8 @@ export function buildReportData(events: readonly NightEvent[], night: string): R
     night,
     firstProblem: findFirstProblem(events) ?? "No problems were logged.",
     shipped,
+    fixRounds,
+    finalGates,
     rolledBack,
     costPerItem,
     costUnavailable,
@@ -372,6 +464,25 @@ function markdownShipped(data: ReportData): string[] {
     const sonarGate = entry.sonarGate ?? "unavailable";
     lines.push(
       `- ${entry.itemId}: ${link} — tests: ${entry.testCount} — cost: ${formatCost(entry.costUsd, entry.costKnown)} — time: ${entry.timeSeconds}s — SonarQube: ${sonarGate}`
+    );
+  }
+  lines.push("");
+  return lines;
+}
+
+function markdownPostShip(data: ReportData): string[] {
+  if (data.fixRounds.length === 0 && data.finalGates.length === 0) return [];
+  const lines = ["## Post-ship checks", ""];
+  for (const round of data.fixRounds) {
+    const cost = round.costUsd === null ? "" : ` — cost: $${round.costUsd.toFixed(4)}`;
+    const checks = round.failedChecks !== "" ? ` — failing checks: ${round.failedChecks}` : "";
+    lines.push(`- ${round.itemId} fix round ${round.round}: ${round.trigger} -> ${round.result}${cost}${checks}`);
+  }
+  for (const gate of data.finalGates) {
+    const timeout = gate.timedOut ? " (timed out)" : "";
+    const checks = gate.failedChecks !== "" ? ` — failing checks: ${gate.failedChecks}` : "";
+    lines.push(
+      `- ${gate.itemId} final gate: CI ${gate.ciStatus ?? "unavailable"}; SonarQube ${gate.sonarGate ?? "unavailable"}; fix rounds ${gate.rounds}${timeout}${checks}`
     );
   }
   lines.push("");
@@ -443,6 +554,7 @@ export function renderReportMarkdown(data: ReportData, summary: string | null): 
     ...markdownHeader(data, summary),
     ...markdownWhatWentWrong(data),
     ...markdownShipped(data),
+    ...markdownPostShip(data),
     ...markdownRolledBack(data),
     ...markdownCost(data),
     ...markdownTime(data),
@@ -506,6 +618,26 @@ function htmlShipped(data: ReportData): string[] {
   });
   parts.push("<ul>", ...items, "</ul>");
   return parts;
+}
+
+function htmlPostShip(data: ReportData): string[] {
+  if (data.fixRounds.length === 0 && data.finalGates.length === 0) return [];
+  const items: string[] = [];
+  for (const round of data.fixRounds) {
+    const cost = round.costUsd === null ? "" : ` — cost: $${round.costUsd.toFixed(4)}`;
+    const checks = round.failedChecks !== "" ? ` — failing checks: ${round.failedChecks}` : "";
+    items.push(
+      `<li>${escapeHtml(round.itemId)} fix round ${round.round}: ${escapeHtml(round.trigger)} &rarr; ${escapeHtml(round.result)}${escapeHtml(cost)}${escapeHtml(checks)}</li>`
+    );
+  }
+  for (const gate of data.finalGates) {
+    const timeout = gate.timedOut ? " (timed out)" : "";
+    const checks = gate.failedChecks !== "" ? ` — failing checks: ${gate.failedChecks}` : "";
+    items.push(
+      `<li>${escapeHtml(gate.itemId)} final gate: CI ${escapeHtml(gate.ciStatus ?? "unavailable")}; SonarQube ${escapeHtml(gate.sonarGate ?? "unavailable")}; fix rounds ${gate.rounds}${escapeHtml(timeout)}${escapeHtml(checks)}</li>`
+    );
+  }
+  return ["<h2>Post-ship checks</h2>", "<ul>", ...items, "</ul>"];
 }
 
 function htmlRolledBack(data: ReportData): string[] {
@@ -577,6 +709,7 @@ export function renderReportHtml(data: ReportData, summary: string | null): stri
     ...htmlHead(data, summary),
     ...htmlWhatWentWrong(data),
     ...htmlShipped(data),
+    ...htmlPostShip(data),
     ...htmlRolledBack(data),
     ...htmlCost(data),
     ...htmlTime(data),

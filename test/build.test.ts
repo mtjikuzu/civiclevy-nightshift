@@ -12,7 +12,7 @@ import {
   writeTaskFile
 } from "../src/build.js";
 import type { CommandResult } from "../src/command.js";
-import { FakeClock, runnerFrom, withTempDir } from "./helpers.js";
+import { FakeClock, ok, runnerFrom, withTempDir } from "./helpers.js";
 
 describe("tirion build step", () => {
   it("filters the environment to the explicit allowlist", () => {
@@ -345,6 +345,44 @@ describe("tirion build step", () => {
         startedAt: new Date("2025-05-01T22:00:00.000Z")
       });
       expect(build.excerpt).toBe("error: key [REDACTED] rejected");
+    });
+  });
+
+  it("creates the results directory before the Tirion call so build cost is read", async () => {
+    await withTempDir(async (dir) => {
+      const resultFile = join(dir, "runs", "2025-05-01", "results", "R6d-attempt-1.json");
+      const taskFile = join(dir, "task.md");
+      await writeTaskFile(taskFile, "TASK");
+      const runner = runnerFrom(async () => {
+        // The directory must already exist for Tirion to write its result file.
+        await writeFile(
+          resultFile,
+          JSON.stringify({
+            usage: { turn: { estimated_usd_micros: 750_000 } },
+            exit_classification: "completed",
+            tools: { calls: 1 },
+            final_text: "done"
+          }),
+          "utf8"
+        );
+        return ok();
+      });
+      const build = await buildItem({
+        runner,
+        worktreePath: "/wt/r6d",
+        sessionId: "sess-1",
+        resume: false,
+        timeoutSeconds: 60,
+        maxModelRequests: 10,
+        resultFile,
+        taskFile,
+        promptFile: taskFile,
+        env: {},
+        clock: { now: () => new Date("2025-05-01T22:00:00.000Z") },
+        startedAt: new Date("2025-05-01T22:00:00.000Z")
+      });
+      expect(build.costKnown).toBe(true);
+      expect(build.costUsd).toBe(0.75);
     });
   });
 

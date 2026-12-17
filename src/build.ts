@@ -175,6 +175,7 @@ export async function buildItem(options: BuildItemOptions): Promise<BuildResult>
     maxModelRequests: options.maxModelRequests
   });
 
+  await mkdir(dirname(options.resultFile), { recursive: true });
   const commandResult = await options.runner.run({
     command: "tirion",
     args,

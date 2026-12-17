@@ -22,6 +22,46 @@ export function openIssuesUrl(): string {
   return `${SONAR_HOST}/api/issues/search?componentKeys=${CIVICLEVY_SONAR_PROJECT_KEY}&resolved=false`;
 }
 
+export function pullRequestIssuesUrl(prNumber: number): string {
+  return `${openIssuesUrl()}&pullRequest=${prNumber}`;
+}
+
+export interface SonarGateCondition {
+  metricKey: string;
+  status: string;
+  actualValue: string | null;
+  comparator: string | null;
+  errorThreshold: string | null;
+}
+
+export function parseQualityGateDetails(payload: unknown): { status: string | null; conditions: SonarGateCondition[] } {
+  const root = payload !== null && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+  const projectStatus = root.projectStatus;
+  if (projectStatus === null || typeof projectStatus !== "object") return { status: null, conditions: [] };
+  const entry = projectStatus as Record<string, unknown>;
+  const status = typeof entry.status === "string" ? entry.status : null;
+  const rawConditions = Array.isArray(entry.conditions) ? entry.conditions : [];
+  const conditions: SonarGateCondition[] = [];
+  for (const raw of rawConditions) {
+    if (raw === null || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const text = (key: string): string | null => {
+      const value = item[key];
+      if (typeof value === "string") return value;
+      if (typeof value === "number") return String(value);
+      return null;
+    };
+    conditions.push({
+      metricKey: text("metricKey") ?? "",
+      status: text("status") ?? "UNKNOWN",
+      actualValue: text("actualValue"),
+      comparator: text("comparator"),
+      errorThreshold: text("errorThreshold")
+    });
+  }
+  return { status, conditions };
+}
+
 export function parseQualityGateStatus(payload: unknown): string | null {
   const root = payload !== null && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
   const status = root.projectStatus;
@@ -66,11 +106,26 @@ export function parseOpenIssues(payload: unknown): { count: number; issues: Sona
 export interface SonarService {
   qualityGate(prNumber: number): Promise<string | null>;
   openIssues(): Promise<SonarIssuesResult>;
+  qualityGateDetails?(prNumber: number): Promise<{ status: string | null; conditions: SonarGateCondition[] }>;
+  pullRequestIssues?(prNumber: number): Promise<SonarIssuesResult>;
 }
 
 export function createSonarService(options: { fetchJson?: FetchJson; projectKey?: string } = {}): SonarService {
   const fetchJson = options.fetchJson ?? createFetchJson();
   const projectKey = options.projectKey ?? CIVICLEVY_SONAR_PROJECT_KEY;
+  const fetchIssues = async (url: string): Promise<SonarIssuesResult> => {
+    try {
+      const parsed = parseOpenIssues(await fetchJson(url));
+      return { available: true, count: parsed.count, issues: parsed.issues };
+    } catch (error) {
+      return {
+        available: false,
+        count: 0,
+        issues: [],
+        error: error instanceof Error ? error.message : String(error)
+      };
+    }
+  };
   return {
     async qualityGate(prNumber: number): Promise<string | null> {
       try {
@@ -80,19 +135,19 @@ export function createSonarService(options: { fetchJson?: FetchJson; projectKey?
         return null;
       }
     },
-    async openIssues(): Promise<SonarIssuesResult> {
+    async qualityGateDetails(prNumber: number): Promise<{ status: string | null; conditions: SonarGateCondition[] }> {
       try {
-        const url = `${SONAR_HOST}/api/issues/search?componentKeys=${projectKey}&resolved=false`;
-        const parsed = parseOpenIssues(await fetchJson(url));
-        return { available: true, count: parsed.count, issues: parsed.issues };
-      } catch (error) {
-        return {
-          available: false,
-          count: 0,
-          issues: [],
-          error: error instanceof Error ? error.message : String(error)
-        };
+        const url = `${SONAR_HOST}/api/qualitygates/project_status?projectKey=${projectKey}&pullRequest=${prNumber}`;
+        return parseQualityGateDetails(await fetchJson(url));
+      } catch {
+        return { status: null, conditions: [] };
       }
+    },
+    async openIssues(): Promise<SonarIssuesResult> {
+      return fetchIssues(`${SONAR_HOST}/api/issues/search?componentKeys=${projectKey}&resolved=false`);
+    },
+    async pullRequestIssues(prNumber: number): Promise<SonarIssuesResult> {
+      return fetchIssues(`${SONAR_HOST}/api/issues/search?componentKeys=${projectKey}&resolved=false&pullRequest=${prNumber}`);
     }
   };
 }

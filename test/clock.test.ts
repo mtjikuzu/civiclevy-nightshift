@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { computeClockOut, formatNightDate, systemClock, systemSleeper } from "../src/clock.js";
+import {
+  CAT_OFFSET,
+  catIsoFromTimestamp,
+  computeClockOut,
+  formatCatIso,
+  formatNightDate,
+  systemClock,
+  systemSleeper
+} from "../src/clock.js";
 
 describe("clock and clock-out", () => {
   it("formats the local night date", () => {
@@ -42,6 +50,15 @@ describe("clock and clock-out", () => {
       computeClockOut({ now, env: { NIGHT_UNTIL: "not-a-date" }, defaultHours: 8 })
     ).toThrow("Invalid NIGHT_UNTIL");
     expect(() => computeClockOut({ now, env: {}, defaultHours: -2 })).toThrow("Invalid defaultHours");
+  });
+
+  it("formats timestamps in CAT (+02:00) and normalizes existing timestamps", () => {
+    expect(CAT_OFFSET).toBe("+02:00");
+    expect(formatCatIso(new Date("2025-05-01T22:00:00.000Z"))).toBe("2025-05-02T00:00:00.000+02:00");
+    expect(formatCatIso(new Date("2025-12-31T22:30:45.123Z"))).toBe("2026-01-01T00:30:45.123+02:00");
+    expect(formatCatIso(new Date("2025-05-02T00:00:00.000+02:00"))).toBe("2025-05-02T00:00:00.000+02:00");
+    expect(catIsoFromTimestamp("2025-05-01T22:00:00Z")).toBe("2025-05-02T00:00:00.000+02:00");
+    expect(catIsoFromTimestamp("not-a-timestamp")).toBe("not-a-timestamp");
   });
 
   it("exposes system clock and sleeper", async () => {

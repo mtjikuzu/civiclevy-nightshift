@@ -21,7 +21,8 @@ export interface PlanDependencies {
     input: string;
     provider: ModelProvider;
     maxRunUsd: number;
-  }) => Promise<{ content: string; costUsd: number }>;
+  maxOutputTokens?: number;
+  }) => Promise<{ content: string; costUsd: number; truncated?: boolean }>;
 }
 
 export interface PlanResult {
@@ -35,8 +36,13 @@ const PLAN_INSTRUCTIONS = `You write one self-contained Tirion coding task promp
 Follow the structure of the hand-run prompt: worktree and branch statement, which spec files and sections to read, task scope, what to build on, out of scope, every Given/When/Then case as a test, done criteria (gofmt, go vet, golangci-lint, race tests with the test database, coverage 85% per package and 90% for new packages, no edited migrations, no nolint or t.Skip), shell rules, and a short finish summary.
 Return only the task prompt text.`;
 
-export function planAgentInput(item: BacklogItem): string {
+export const PLAN_MAX_OUTPUT_TOKENS = 8_192;
+
+export function planAgentInput(item: BacklogItem, shorter = false): string {
   const cases = item.cases.length > 0 ? item.cases.map((entry) => `- ${entry}`).join("\n") : "(none listed)";
+  const shortenNote = shorter
+    ? "\nThe previous plan was cut off at the model output limit. Return a shorter, complete Tirion task prompt that fits within the output limit; keep all required sections and cases but be concise."
+    : "";
   return `Backlog item ${item.id}: ${item.title}
 Source: ${item.source}
 Dependencies: ${item.dependencies.join(", ") || "none"}
@@ -44,7 +50,7 @@ Description:
 ${item.description}
 Given/When/Then cases:
 ${cases}
-Write the Tirion task prompt for this item.`;
+Write the Tirion task prompt for this item.${shortenNote}`;
 }
 
 /** Plan step: Omega agent through DeepSeek, with a deterministic template fallback. */
@@ -75,18 +81,35 @@ export async function planItem(deps: PlanDependencies): Promise<PlanResult> {
       apiKey
     });
     const runner = deps.agentRunner ?? runOmegaAgentTask;
-    const result = await runner({
+    let result = await runner({
       name: "CivicLevy planner",
       instructions: PLAN_INSTRUCTIONS,
       input: planAgentInput(deps.item),
       provider,
-      maxRunUsd: deps.config.budgets.planRunUsd
+      maxRunUsd: deps.config.budgets.planRunUsd,
+      maxOutputTokens: PLAN_MAX_OUTPUT_TOKENS
     });
+    let totalCostUsd = result.costUsd;
+    if (result.truncated === true) {
+      const retry = await runner({
+        name: "CivicLevy planner",
+        instructions: PLAN_INSTRUCTIONS,
+        input: planAgentInput(deps.item, true),
+        provider,
+        maxRunUsd: deps.config.budgets.planRunUsd,
+        maxOutputTokens: PLAN_MAX_OUTPUT_TOKENS
+      });
+      totalCostUsd += retry.costUsd;
+      if (retry.truncated === true) {
+        return { ...fallback("plan agent output was truncated"), costUsd: totalCostUsd };
+      }
+      result = retry;
+    }
     const task = result.content.trim();
     if (task === "") {
-      return { ...fallback("plan agent returned an empty task"), costUsd: result.costUsd };
+      return { ...fallback("plan agent returned an empty task"), costUsd: totalCostUsd };
     }
-    return { task, source: "agent", costUsd: result.costUsd };
+    return { task, source: "agent", costUsd: totalCostUsd };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return fallback(`plan agent unavailable: ${message}`);
