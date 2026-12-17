@@ -1,0 +1,833 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { describe, expect, it } from "vitest";
+import type { CommandRequest, CommandResult, CommandRunner } from "../src/command.js";
+import { formatNightDate } from "../src/clock.js";
+import { createCrewPaths, createCrewRedactor, runCrewNight, type CrewDependencies } from "../src/crew.js";
+import type { PlanDependencies } from "../src/plan.js";
+import type { ReportAgentRunner } from "../src/report.js";
+import { PidLockError, readCheckpoint, writeCheckpoint } from "../src/state.js";
+import type { BacklogItem, Checkpoint, CrewConfig, NightEvent } from "../src/types.js";
+import { FakeClock, FakeSleeper, fail, ok, runnerFrom, withTempDir, type RecordingRunner } from "./helpers.js";
+
+const TEST_OUTPUT = [
+  "--- PASS: TestA (0.00s)",
+  "--- PASS: TestB (0.01s)",
+  "ok  example.com/app/internal/old\t0.2s\tcoverage: 91.0% of statements",
+  "ok  example.com/app/internal/new\t0.2s\tcoverage: 95.0% of statements"
+].join("\n");
+
+const r6dItem: BacklogItem = {
+  id: "R6d",
+  title: "Amend the same profile",
+  source: "build-pack",
+  estimateMinutes: 35,
+  dependencies: ["R6c"],
+  description: "Use the application workflow for allowed profile changes.",
+  cases: ["Given an approved address, when a new address is proposed, then the old address stays effective."],
+  order: 0
+};
+
+interface HarnessOptions {
+  items?: BacklogItem[];
+  configOverrides?: Partial<CrewConfig>;
+  envOverrides?: Record<string, string | undefined>;
+  existingPr?: boolean;
+  gofmtFail?: boolean;
+  gofmtFailCount?: number;
+  shipCreateFail?: boolean;
+  tirionImpl?: (request: CommandRequest, resultFile: string) => Promise<CommandResult> | CommandResult;
+  planAgentRunner?: PlanDependencies["agentRunner"];
+  reportAgentRunner?: ReportAgentRunner;
+  clockStart?: string;
+  untilMinutes?: number;
+  state?: Checkpoint;
+  writeEvents?: string;
+  isAlive?: (pid: number) => boolean;
+  extraRunner?: (request: CommandRequest) => CommandResult | undefined;
+}
+
+interface Harness {
+  deps: CrewDependencies;
+  clock: FakeClock;
+  sleeper: FakeSleeper;
+  start: Date;
+  night: string;
+  runDir: string;
+  tirionRequests: CommandRequest[];
+  runner: RecordingRunner;
+  tirionRunner: RecordingRunner;
+  worktreeRoot: string;
+}
+
+async function createHarness(dir: string, options: HarnessOptions = {}): Promise<Harness> {
+  const start = new Date(options.clockStart ?? "2025-05-01T22:00:00.000Z");
+  const clock = new FakeClock(start);
+  const sleeper = new FakeSleeper(clock);
+  const night = formatNightDate(start);
+  const until = new Date(start.getTime() + (options.untilMinutes ?? 10) * 60_000).toISOString();
+  const worktreeRoot = options.configOverrides?.worktreeRoot ?? join(dir, "worktrees");
+  const config: CrewConfig = {
+    productRepo: "/product/repo",
+    worktreeRoot,
+    completedItems: ["R6c"],
+    models: { plan: "deepseek-v4-flash", report: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" },
+    budgets: { nightlyUsd: 6, planRunUsd: 0.25, reportRunUsd: 0.25 },
+    timeouts: { tirionSeconds: 60, commandSeconds: 30 },
+    patrolIntervalMinutes: 10,
+    defaultHours: 1,
+    maxItemFailures: 2,
+    tirionMaxModelRequests: 250,
+    ...options.configOverrides
+  };
+  const paths = createCrewPaths({
+    repoRoot: dir,
+    productRepo: config.productRepo,
+    worktreeRoot: config.worktreeRoot
+  });
+  const runDir = join(paths.runsDir, night);
+
+  const env: Record<string, string | undefined> = {
+    DEEPSEEK_API_KEY: "sk-testsky1234567890",
+    CIVICLEVY_TEST_DATABASE_URL: "postgres:///postgres?host=/var/run/postgresql",
+    PATH: "/bin",
+    HOME: "/home/night",
+    NIGHT_UNTIL: until,
+    UNLISTED_SECRET: "should-not-reach-tirion",
+    ...options.envOverrides
+  };
+
+  const tirionRequests: CommandRequest[] = [];
+  const tirionRunner = runnerFrom(async (request: CommandRequest): Promise<CommandResult> => {
+    tirionRequests.push(request);
+    const resultFileIndex = request.args?.indexOf("--result-file") ?? -1;
+    const resultFile = resultFileIndex >= 0 ? (request.args?.[resultFileIndex + 1] ?? "") : "";
+    if (options.tirionImpl) return options.tirionImpl(request, resultFile);
+    if (resultFile !== "") {
+      await mkdir(dirname(resultFile), { recursive: true });
+      await writeFile(
+        resultFile,
+        JSON.stringify({
+          usage: { turn: { estimated_usd_micros: 1_000_000 } },
+          exit_classification: "completed",
+          tools: { calls: [{ name: "bash" }] },
+          final_text: "All tests pass."
+        }),
+        "utf8"
+      );
+    }
+    clock.advance(2000);
+    return ok();
+  });
+
+  let gofmtFailuresRemaining = options.gofmtFailCount ?? 0;
+  const runner = runnerFrom((request: CommandRequest): CommandResult => {
+    const extra = options.extraRunner?.(request);
+    if (extra !== undefined) return extra;
+    const args = request.args ?? [];
+    if (request.command === "gofmt") {
+      if (options.gofmtFail) return ok("main.go\n");
+      if (gofmtFailuresRemaining > 0) {
+        gofmtFailuresRemaining -= 1;
+        return ok("main.go\n");
+      }
+      return ok("");
+    }
+    if (request.command === "golangci-lint") return ok("0 issues.\n");
+    if (request.command === "go") {
+      if (args[0] === "vet") return ok("");
+      if (args[0] === "test") return ok(TEST_OUTPUT);
+      return fail("unexpected go command");
+    }
+    if (request.command === "git") {
+      if (args.includes("fetch")) return ok();
+      if (args.includes("--no-merged")) return ok("");
+      if (args.includes("remove") || args.includes("branch")) return fail("not found");
+      if (args.includes("add") || args.includes("merge") || args.includes("commit") || args.includes("push")) {
+        return ok();
+      }
+      if (args.includes("ls-tree")) {
+        return args.includes("internal/store/migrations")
+          ? ok("internal/store/migrations/00001_init.sql\n")
+          : ok("internal/old/main.go\n");
+      }
+      if (args.includes("diff")) return ok("");
+      if (args.includes("ls-files")) return ok("");
+      if (args.includes("status")) return ok(" M main.go\n");
+      return fail(`unexpected git ${args.join(" ")}`);
+    }
+    if (request.command === "gh") {
+      if (args[1] === "list") {
+        return ok(
+          options.existingPr
+            ? '[{"number":7,"url":"https://github.com/mtjikuzu/civiclevy/pull/7"}]'
+            : "[]"
+        );
+      }
+      if (args[1] === "create") {
+        return options.shipCreateFail
+          ? fail("create failed")
+          : ok("https://github.com/mtjikuzu/civiclevy/pull/77\n");
+      }
+    }
+    return fail(`unexpected ${request.command} ${args.join(" ")}`);
+  });
+
+  if (options.state) {
+    await writeCheckpoint(paths.stateFile, options.state);
+  }
+  if (options.writeEvents) {
+    await mkdir(runDir, { recursive: true });
+    await writeFile(join(runDir, "events.jsonl"), options.writeEvents, "utf8");
+  }
+
+  let sessionCounter = 0;
+  const deps: CrewDependencies = {
+    config,
+    paths,
+    clock,
+    sleeper,
+    runner,
+    tirionRunner,
+    sonar: {
+      async qualityGate() {
+        return "OK";
+      },
+      async openIssues() {
+        return { available: true, count: 1, issues: [] };
+      }
+    },
+    redactor: createCrewRedactor(env),
+    env,
+    planAgentRunner: options.planAgentRunner ?? (async () => ({ content: "MODEL TASK FOR R6d", costUsd: 0.1 })),
+    reportAgentRunner: options.reportAgentRunner ?? (async () => ({ content: "Quiet night, nothing failed.", costUsd: 0.05 })),
+    loadBacklogImpl: async () => options.items ?? [r6dItem],
+    newSessionId: () => `sess-${(sessionCounter += 1)}`,
+    pid: 4242,
+    isAlive: options.isAlive ?? (() => false)
+  };
+
+  return { deps, clock, sleeper, start, night, runDir, tirionRequests, runner, tirionRunner, worktreeRoot };
+}
+
+async function readEvents(runDir: string): Promise<NightEvent[]> {
+  const raw = await readFile(join(runDir, "events.jsonl"), "utf8");
+  return raw
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as NightEvent);
+}
+
+function checkpointBase(night: string, start: Date, step: Checkpoint["step"]): Checkpoint {
+  const iso = start.toISOString();
+  return {
+    night,
+    step,
+    startedAt: iso,
+    updatedAt: iso,
+    retryCount: 0,
+    item: r6dItem
+  };
+}
+
+function buildResult() {
+  return {
+    status: "succeeded" as const,
+    exitCode: 0,
+    costUsd: 1,
+    costKnown: true,
+    exitClassification: "completed",
+    toolCalls: [],
+    finalText: "All tests pass.",
+    excerpt: "",
+    durationMs: 2000,
+    requestCapReached: false,
+    maxModelRequests: 250
+  };
+}
+
+function verifyPassed() {
+  return {
+    passed: true,
+    checks: [{ name: "gofmt", passed: true, excerpt: "" }],
+    testCount: 7,
+    durationMs: 100
+  };
+}
+
+describe("crew integration", () => {
+  it("runs a full happy night, ships one PR, patrols and writes the report from the log", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir);
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(result.checkpoint.step).toBe("done");
+
+      const events = await readEvents(h.runDir);
+      for (const event of events) {
+        expect(event.ts).toBeTypeOf("string");
+        expect(event.step).toBeTypeOf("string");
+        expect("item" in event).toBe(true);
+        expect(event.outcome).toBeTypeOf("string");
+      }
+      const steps = events.map((event) => `${event.step}:${event.outcome}`);
+      expect(steps).toContain("plan:agent");
+      expect(steps).toContain("build:session_recorded");
+      expect(steps).toContain("build:succeeded");
+      expect(steps).toContain("verify:passed");
+      expect(steps).toContain("gate:passed");
+      expect(steps).toContain("ship:shipped");
+      expect(steps).toContain("ship:sonar_gate");
+      expect(steps).toContain("pick:none");
+      expect(steps).toContain("patrol:heartbeat");
+      expect(steps).toContain("report:agent");
+      expect(steps).toContain("report:written");
+      expect(steps).toContain("heartbeat:ok");
+      // session id is recorded before launch
+      expect(events.findIndex((event) => event.outcome === "session_recorded")).toBeLessThan(
+        events.findIndex((event) => event.step === "build" && event.outcome === "succeeded")
+      );
+
+      const shipEvent = events.find((event) => event.step === "ship" && event.outcome === "shipped");
+      expect(shipEvent).toMatchObject({
+        item: "R6d",
+        prUrl: "https://github.com/mtjikuzu/civiclevy/pull/77",
+        prNumber: 77,
+        branch: "night/r6d",
+        existing: false,
+        sonarGate: "OK",
+        testCount: 2,
+        itemCostUsd: 1.1
+      });
+
+      const tirion = h.tirionRequests[0];
+      expect(tirion?.command).toBe("tirion");
+      expect(tirion?.args).toContain("--session-id");
+      expect(tirion?.args).toContain("sess-1");
+      expect(tirion?.args).toContain("--max-model-requests");
+      expect(tirion?.args?.[(tirion.args?.indexOf("--max-model-requests") ?? 0) + 1]).toBe("250");
+      expect(tirion?.cwd).toBe(join(h.worktreeRoot, "r6d"));
+      expect(tirion?.env).toEqual({
+        PATH: "/bin",
+        HOME: "/home/night",
+        DEEPSEEK_API_KEY: "sk-testsky1234567890",
+        CIVICLEVY_TEST_DATABASE_URL: "postgres:///postgres?host=/var/run/postgresql"
+      });
+      expect(tirion?.env).not.toHaveProperty("UNLISTED_SECRET");
+
+      const taskFile = join(h.runDir, "tasks", "R6d-task.md");
+      expect(await readFile(taskFile, "utf8")).toBe("MODEL TASK FOR R6d");
+
+      // Report numbers match the saved log (plan 0.1 + build 1 + report 0.05 = 1.15).
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      const html = await readFile(join(h.runDir, "report.html"), "utf8");
+      expect(markdown).toContain("Total: $1.1500");
+      expect(markdown).toContain("| R6d | $1.1000 |");
+      expect(markdown).toContain("| R6d | 2 |");
+      expect(markdown).toContain("https://github.com/mtjikuzu/civiclevy/pull/77");
+      expect(markdown).toContain("tests: 2");
+      expect(markdown).toContain("Quiet night, nothing failed.");
+      expect(html).toContain("Total: $1.1500");
+      expect(html).toContain("Quiet night, nothing failed.");
+
+      const cp = await readCheckpoint(h.deps.paths.stateFile);
+      expect(cp).toMatchObject({
+        step: "done",
+        reportLogged: true,
+        reportSource: "agent",
+        reportSummary: "Quiet night, nothing failed.",
+        reportCostUsd: 0.05
+      });
+      expect(events.filter((event) => event.costUsd !== undefined).reduce((sum, event) => sum + Number(event.costUsd), 0)).toBeCloseTo(1.15);
+      expect(h.sleeper.sleeps).toEqual([10 * 60_000 - 2000]);
+      await expect(readFile(h.deps.paths.pidFile, "utf8")).rejects.toThrow();
+    });
+  });
+
+  it("retries once in the same session, then fails and blocks after two failed attempts", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, { gofmtFail: true });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(h.tirionRequests).toHaveLength(4);
+      const first = h.tirionRequests[0];
+      const retry = h.tirionRequests[1];
+      const secondAttempt = h.tirionRequests[2];
+      expect(first?.args).toContain("--session-id");
+      expect(first?.args).toContain("sess-1");
+      expect(retry?.args).toContain("--resume");
+      expect(retry?.args).toContain("--resume-existing");
+      expect(retry?.args).toContain("sess-1");
+      expect(secondAttempt?.args).toContain("sess-2");
+      expect(retry?.args?.[(retry.args?.indexOf("--prompt") ?? 0) + 1]).toContain("R6d-retry-1.md");
+
+      const retryPrompt = await readFile(join(h.runDir, "tasks", "R6d-retry-1.md"), "utf8");
+      expect(retryPrompt).toContain("gofmt");
+      expect(retryPrompt).toContain("main.go");
+
+      const events = await readEvents(h.runDir);
+      expect(events.filter((event) => event.step === "gate" && event.outcome === "retry")).toHaveLength(2);
+      expect(events.filter((event) => event.step === "gate" && event.outcome === "failed")).toHaveLength(2);
+      expect(events.filter((event) => event.outcome === "blocked")).toHaveLength(1);
+      expect(events.some((event) => event.step === "ship")).toBe(false);
+      expect(events.some((event) => event.step === "verify" && event.outcome === "failed")).toBe(true);
+
+      // nothing was pushed
+      expect(h.runner.requests.some((request) => (request.args ?? []).includes("push"))).toBe(false);
+      expect(h.runner.requests.some((request) => request.command === "gh")).toBe(false);
+
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("## Items rolled back");
+      expect(markdown).toContain("R6d: failed after retry: gofmt");
+      expect(markdown).toContain("Item R6d is blocked");
+      expect((await readCheckpoint(h.deps.paths.stateFile))?.step).toBe("done");
+    });
+  });
+
+  it("records the session id before launch so a restart resumes the same Tirion session", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        tirionImpl: () => {
+          throw new Error("simulated kill");
+        }
+      });
+      await expect(runCrewNight(h.deps)).rejects.toThrow("simulated kill");
+      const afterCrash = await readCheckpoint(h.deps.paths.stateFile);
+      expect(afterCrash).toMatchObject({
+        step: "build",
+        sessionId: "sess-1",
+        buildLaunched: true,
+        worktreeCreated: true
+      });
+      const eventsAfterCrash = await readEvents(h.runDir);
+      expect(eventsAfterCrash.some((event) => event.outcome === "session_recorded")).toBe(true);
+      expect(eventsAfterCrash.some((event) => event.step === "build" && event.outcome === "succeeded")).toBe(false);
+      // pidfile released after the failure
+      await expect(readFile(h.deps.paths.pidFile, "utf8")).rejects.toThrow();
+
+      // Restart with a working Tirion runner and the same state.
+      const resumedRequests: CommandRequest[] = [];
+      const resumedTirion = runnerFrom(async (request: CommandRequest) => {
+        resumedRequests.push(request);
+        expect(request.args).toContain("--resume");
+        expect(request.args).toContain("--resume-existing");
+        expect(request.args).toContain("sess-1");
+        const resultFile = request.args?.[(request.args.indexOf("--result-file") ?? 0) + 1] ?? "";
+        await mkdir(dirname(resultFile), { recursive: true });
+        await writeFile(
+          resultFile,
+          JSON.stringify({
+            usage: { turn: { estimated_usd_micros: 1_000_000 } },
+            exit_classification: "completed",
+            tools: { calls: 1 },
+            final_text: "Finished after resume."
+          }),
+          "utf8"
+        );
+        return ok();
+      });
+      const restarted = await runCrewNight({ ...h.deps, tirionRunner: resumedTirion });
+      expect(resumedRequests).toHaveLength(1);
+      expect(restarted.exitCode).toBe(0);
+      expect(restarted.checkpoint.step).toBe("done");
+      const events = await readEvents(h.runDir);
+      expect(events.filter((event) => event.outcome === "session_recorded")).toHaveLength(1);
+      expect(events.filter((event) => event.step === "plan")).toHaveLength(1);
+      expect(events.filter((event) => event.step === "ship" && event.outcome === "shipped")).toHaveLength(1);
+      expect(events.find((event) => event.step === "build" && event.outcome === "succeeded")).toMatchObject({
+        sessionId: "sess-1",
+        resumed: true
+      });
+      expect(h.tirionRequests).toHaveLength(1);
+    });
+  });
+
+  it("resumes at each recorded step from the checkpoint", async () => {
+    const steps: Checkpoint["step"][] = ["plan", "build", "verify", "gate", "ship", "report", "done"];
+    for (const step of steps) {
+      await withTempDir(async (dir) => {
+        const probeStart = new Date("2025-05-01T22:00:00.000Z");
+        const night = formatNightDate(probeStart);
+        const worktreePath = join(dir, "worktrees", "r6d");
+        const base = checkpointBase(night, probeStart, step);
+        let state: Checkpoint = { ...base };
+        if (step !== "plan") {
+          state = {
+            ...state,
+            task: "TASK",
+            planSource: "template",
+            planCostUsd: 0,
+            branch: "night/r6d",
+            worktreePath,
+            worktreeCreated: true,
+            sessionId: "sess-x",
+            buildLaunched: true,
+            buildStartedAt: probeStart.toISOString(),
+            taskFile: join(dir, "runs", night, "tasks", "R6d-task.md"),
+            resultFile: join(dir, "runs", night, "results", "R6d-attempt-1.json")
+          };
+        }
+        if (["verify", "gate", "ship"].includes(step)) {
+          state = { ...state, buildResult: buildResult() };
+        }
+        if (["gate", "ship"].includes(step)) {
+          state = { ...state, verify: verifyPassed() };
+        }
+        if (step === "report") {
+          state = { ...state, reportLogged: true, reportSummary: "Saved summary." };
+        }
+        if (step === "done") {
+          state = { ...state, reportSummary: "Already done." };
+        }
+        const h = await createHarness(dir, {
+          state,
+          existingPr: step === "ship"
+        });
+        const result = await runCrewNight(h.deps);
+        expect(result.exitCode).toBe(0);
+        expect(result.checkpoint.step).toBe("done");
+        const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+        if (step === "report") expect(markdown).toContain("Saved summary.");
+        if (step === "done") expect(markdown).toContain("Already done.");
+        if (step === "plan") {
+          expect(h.tirionRequests[0]?.args).toContain("--session-id");
+        }
+        if (step === "build") {
+          expect(h.tirionRequests[0]?.args).toContain("--resume");
+          expect(
+            h.runner.requests.some(
+              (request) =>
+                request.command === "git" &&
+                (request.args ?? []).includes("worktree") &&
+                (request.args ?? []).includes("add") &&
+                (request.args ?? []).some((arg) => arg.includes("r6d"))
+            )
+          ).toBe(false);
+        }
+        if (step === "verify" || step === "gate" || step === "ship") {
+          expect(h.tirionRequests).toHaveLength(0);
+        }
+        if (step === "gate") {
+          expect(h.runner.requests.some((request) => request.command === "gofmt")).toBe(false);
+        }
+        if (step === "ship") {
+          expect(h.runner.requests.some((request) => request.command === "gh" && request.args?.[1] === "create")).toBe(false);
+          const events = await readEvents(h.runDir);
+          expect(events.find((event) => event.step === "ship")).toMatchObject({ outcome: "shipped", existing: true });
+        }
+        if (step === "done") {
+          expect(h.runner.requests).toHaveLength(0);
+          expect(h.tirionRequests).toHaveLength(0);
+        }
+      });
+    }
+  });
+
+  it("switches to patrol when the nightly spend cap is reached", async () => {
+    await withTempDir(async (dir) => {
+      const start = new Date("2025-05-01T22:00:00.000Z");
+      const night = formatNightDate(start);
+      const h = await createHarness(dir, {
+        writeEvents: `${JSON.stringify({ ts: start.toISOString(), step: "build", item: "R6d", outcome: "succeeded", costUsd: 6.5 })}\n`
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(h.tirionRequests).toHaveLength(0);
+      const events = await readEvents(h.runDir);
+      const cap = events.find((event) => event.step === "pick" && event.outcome === "spend_cap");
+      expect(cap).toMatchObject({ item: null, spendUsd: 6.5, capUsd: 6 });
+      expect(events.some((event) => event.step === "patrol" && event.outcome === "heartbeat")).toBe(true);
+      expect(events.some((event) => event.step === "plan")).toBe(false);
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("| R6d | $6.5000 |");
+      expect(markdown).toContain("Total: $6.5500");
+      expect((await readCheckpoint(h.deps.paths.stateFile))?.step).toBe("done");
+      expect(night).toBe(formatNightDate(start));
+    });
+  });
+
+  it("patrols when nothing is pickable and ends with a report at clock-out", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        items: [r6dItem],
+        configOverrides: { completedItems: ["R6c", "R6d"] }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(h.tirionRequests).toHaveLength(0);
+      const events = await readEvents(h.runDir);
+      expect(events.find((event) => event.step === "pick")).toMatchObject({ outcome: "none" });
+      expect(events.some((event) => event.step === "heartbeat" && event.phase === "pick")).toBe(true);
+      expect(events.filter((event) => event.step === "patrol")).toHaveLength(1);
+      expect(events.some((event) => event.step === "report" && event.outcome === "written")).toBe(true);
+      expect(await readFile(join(h.runDir, "report.md"), "utf8")).toContain("## Patrol findings");
+    });
+  });
+
+  it("writes a report immediately at clock-out with the deterministic summary fallback", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        envOverrides: { DEEPSEEK_API_KEY: undefined }
+      });
+      const result = await runCrewNight(h.deps, { hours: 0 });
+      expect(result.exitCode).toBe(0);
+      expect(result.checkpoint.step).toBe("done");
+      expect(h.tirionRequests).toHaveLength(0);
+      const events = await readEvents(h.runDir);
+      expect(events.find((event) => event.step === "report")).toMatchObject({
+        outcome: "template",
+        costUsd: 0
+      });
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("Deterministic report generated from the saved night log");
+      expect(events.some((event) => event.step === "pick")).toBe(false);
+    });
+  });
+
+  it("redacts known secrets from the night log", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        envOverrides: { DEEPSEEK_API_KEY: "plainsecretvalue99" },
+        planAgentRunner: async () => {
+          throw new Error("provider echoed plainsecretvalue99 back");
+        }
+      });
+      await runCrewNight(h.deps);
+      const raw = await readFile(join(h.runDir, "events.jsonl"), "utf8");
+      expect(raw).toContain("[REDACTED]");
+      expect(raw).not.toContain("plainsecretvalue99");
+      const events = await readEvents(h.runDir);
+      expect(events.find((event) => event.step === "plan")).toMatchObject({ outcome: "template" });
+    });
+  });
+
+  it("counts repeated shipping failures toward blocking and keeps going", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, { shipCreateFail: true });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      expect(events.filter((event) => event.step === "ship" && event.outcome === "failed")).toHaveLength(2);
+      expect(events.filter((event) => event.outcome === "blocked")).toHaveLength(1);
+      expect(events.some((event) => event.step === "ship" && event.outcome === "shipped")).toBe(false);
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("gh pr create failed");
+    });
+  });
+
+  it("refuses a second concurrent crew via the pidfile", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, { isAlive: (pid) => pid === 999 });
+      await mkdir(dirname(h.deps.paths.pidFile), { recursive: true });
+      await writeFile(h.deps.paths.pidFile, "999\n", "utf8");
+      await expect(runCrewNight(h.deps)).rejects.toThrow(PidLockError);
+    });
+  });
+
+  it("ignores a checkpoint from another night and starts fresh", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        state: {
+          night: "1999-01-01",
+          step: "done",
+          startedAt: "1999-01-01T00:00:00.000Z",
+          updatedAt: "1999-01-01T00:00:00.000Z",
+          retryCount: 0
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(result.night).toBe(h.night);
+      expect((await readCheckpoint(h.deps.paths.stateFile))?.night).toBe(h.night);
+      expect(h.tirionRequests).toHaveLength(1);
+    });
+  });
+
+  it("rejects incomplete checkpoints", async () => {
+    const cases: { step: Checkpoint["step"]; patch?: Partial<Checkpoint>; needle: string }[] = [
+      { step: "plan", needle: "plan has no item" },
+      { step: "build", needle: "build has no item" },
+      { step: "verify", needle: "verify is incomplete" },
+      { step: "gate", needle: "gate is incomplete" },
+      { step: "ship", needle: "ship is incomplete" }
+    ];
+    for (const scenario of cases) {
+      await withTempDir(async (dir) => {
+        const start = new Date("2025-05-01T22:00:00.000Z");
+        const state: Checkpoint = {
+          night: formatNightDate(start),
+          step: scenario.step,
+          startedAt: start.toISOString(),
+          updatedAt: start.toISOString(),
+          retryCount: 0
+        };
+        const h = await createHarness(dir, { state });
+        await expect(runCrewNight(h.deps)).rejects.toThrow(scenario.needle);
+        await expect(readFile(h.deps.paths.pidFile, "utf8")).rejects.toThrow();
+      });
+    }
+  });
+
+  it("keeps per-item cost from the plan and every build attempt across a gate retry", async () => {
+    await withTempDir(async (dir) => {
+      let attempt = 0;
+      const h = await createHarness(dir, {
+        gofmtFailCount: 1,
+        reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
+        tirionImpl: async (_request, resultFile) => {
+          attempt += 1;
+          await mkdir(dirname(resultFile), { recursive: true });
+          await writeFile(
+            resultFile,
+            JSON.stringify({
+              usage: { turn: { estimated_usd_micros: attempt === 1 ? 1_000_000 : 2_000_000 } },
+              exit_classification: "completed",
+              tools: { calls: 1 },
+              final_text: "done"
+            }),
+            "utf8"
+          );
+          return ok();
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const buildCosts = events
+        .filter((event) => event.step === "build" && typeof event.costUsd === "number")
+        .map((event) => event.costUsd);
+      expect(buildCosts).toEqual([1, 2]);
+      const ship = events.find((event) => event.step === "ship" && event.outcome === "shipped");
+      expect(ship).toMatchObject({ itemCostUsd: 3.1, itemCostKnown: true });
+      const create = h.runner.requests.find(
+        (request) => request.command === "gh" && request.args?.[1] === "create"
+      );
+      expect(create?.args?.join(" ")).toContain("Cost: $3.1000");
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("| R6d | $3.1000 |");
+      expect(markdown).toContain("Total: $3.1000");
+    });
+  });
+
+  it("records unknown Tirion cost and shows cost unavailable in the report", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 }),
+        tirionImpl: () => ({ exitCode: 1, stdout: "", stderr: "killed", timedOut: true })
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      const events = await readEvents(h.runDir);
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "timed_out");
+      expect(buildEvent).toMatchObject({ costKnown: false });
+      expect(buildEvent?.costUsd).toBeUndefined();
+      const shipEvent = events.find((event) => event.step === "ship" && event.outcome === "shipped");
+      expect(shipEvent).toMatchObject({ itemCostKnown: false, itemCostUsd: 0.1 });
+      const create = h.runner.requests.find(
+        (request) => request.command === "gh" && request.args?.[1] === "create"
+      );
+      expect(create?.args?.join(" ")).toContain("Cost: cost unavailable");
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("R6d: cost unavailable");
+      expect(markdown).toContain("| R6d | cost unavailable |");
+      expect(markdown).not.toContain("| R6d | $0.0000 |");
+      expect(markdown).toContain("Cost unavailable for R6d");
+      const html = await readFile(join(h.runDir, "report.html"), "utf8");
+      expect(html).toContain("cost unavailable");
+    });
+  });
+
+  it("does not retry when the nightly spend cap is already reached", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        gofmtFail: true,
+        configOverrides: {
+          budgets: { nightlyUsd: 0.5, planRunUsd: 0.25, reportRunUsd: 0.25 }
+        },
+        reportAgentRunner: async () => ({ content: "Quiet night, nothing failed.", costUsd: 0 })
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(h.tirionRequests).toHaveLength(1);
+      const events = await readEvents(h.runDir);
+      expect(events.some((event) => event.step === "gate" && event.outcome === "retry")).toBe(false);
+      const failed = events.find((event) => event.step === "gate" && event.outcome === "failed");
+      expect(failed).toMatchObject({ item: "R6d", reason: "spend cap reached" });
+      expect(events.filter((event) => event.step === "build" && event.outcome === "succeeded")).toHaveLength(1);
+      expect(events.some((event) => event.step === "patrol" && event.outcome === "heartbeat")).toBe(true);
+      await expect(readFile(join(h.runDir, "tasks", "R6d-retry-1.md"), "utf8")).rejects.toThrow();
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      expect(markdown).toContain("R6d: spend cap reached");
+    });
+  });
+
+  it("records a request_cap stop, fails the attempt without retry, and reports the request limit", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        configOverrides: { maxItemFailures: 1 },
+        tirionImpl: async (_request, resultFile) => {
+          await mkdir(dirname(resultFile), { recursive: true });
+          await writeFile(
+            resultFile,
+            JSON.stringify({
+              usage: { turn: { estimated_usd_micros: 500_000 } },
+              exit_classification: "incomplete",
+              outcome: { status: "incomplete", reason: "step_limit" },
+              tools: { calls: 250 },
+              final_text: "stopped at the model-request limit (250 of 250 model requests)"
+            }),
+            "utf8"
+          );
+          return { exitCode: 1, stdout: "", stderr: "", timedOut: false };
+        }
+      });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(0);
+      expect(h.tirionRequests).toHaveLength(1);
+      expect(h.tirionRequests[0]?.args).toContain("--max-model-requests");
+      expect(
+        h.tirionRequests[0]?.args?.[
+          (h.tirionRequests[0]?.args?.indexOf("--max-model-requests") ?? 0) + 1
+        ]
+      ).toBe("250");
+
+      const events = await readEvents(h.runDir);
+      const buildEvent = events.find((event) => event.step === "build" && event.outcome === "request_cap");
+      expect(buildEvent).toMatchObject({ item: "R6d", maxModelRequests: 250, count: 250 });
+      expect(events.some((event) => event.step === "gate" && event.outcome === "retry")).toBe(false);
+      expect(events.some((event) => event.step === "build" && event.outcome === "failed" && event.resumed === true)).toBe(false);
+      const gateFailed = events.find((event) => event.step === "gate" && event.outcome === "failed");
+      expect(gateFailed).toMatchObject({
+        item: "R6d",
+        reason: "stopped at the 250-request limit"
+      });
+      expect(events.some((event) => event.outcome === "blocked")).toBe(true);
+
+      const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
+      const line = "R6d: stopped at the 250-request limit";
+      expect(markdown).toContain(`- ${line}`);
+      expect(markdown.indexOf(line)).toBeGreaterThan(markdown.indexOf("## What went wrong first"));
+      expect(markdown.indexOf(line)).toBeLessThan(markdown.indexOf("## Items shipped"));
+      const html = await readFile(join(h.runDir, "report.html"), "utf8");
+      expect(html).toContain(`<li>${line}</li>`);
+    });
+  });
+
+  it("exposes path and redactor helpers", () => {
+    const paths = createCrewPaths({
+      repoRoot: "/r",
+      productRepo: "/p",
+      worktreeRoot: "/w"
+    });
+    expect(paths).toEqual({
+      repoRoot: "/r",
+      productRepo: "/p",
+      worktreeRoot: "/w",
+      runsDir: "/r/runs",
+      stateFile: "/r/state/night.json",
+      pidFile: "/r/state/crew.pid"
+    });
+    const redactor = createCrewRedactor({ DEEPSEEK_API_KEY: "plainsecretvalue" });
+    expect(redactor.redactString("secret plainsecretvalue")).toBe("secret [REDACTED]");
+  });
+});

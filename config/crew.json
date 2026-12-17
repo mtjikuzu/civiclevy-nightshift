@@ -1,0 +1,39 @@
+{
+  "productRepo": "/home/night/work/civiclevy",
+  "worktreeRoot": "~/night/worktrees",
+  "completedItems": [
+    "R1a",
+    "R1b",
+    "R1c",
+    "R2a",
+    "R2b",
+    "R3a",
+    "R3b",
+    "R3c",
+    "R4a",
+    "R4b",
+    "R5a",
+    "R5b",
+    "R6a",
+    "R6b",
+    "R6c"
+  ],
+  "models": {
+    "plan": "deepseek-v4-flash",
+    "report": "deepseek-v4-flash",
+    "baseUrl": "https://api.deepseek.com"
+  },
+  "budgets": {
+    "nightlyUsd": 6,
+    "planRunUsd": 0.25,
+    "reportRunUsd": 0.25
+  },
+  "timeouts": {
+    "tirionSeconds": 2700,
+    "commandSeconds": 1800
+  },
+  "patrolIntervalMinutes": 10,
+  "defaultHours": 8,
+  "maxItemFailures": 2,
+  "tirionMaxModelRequests": 250
+}
