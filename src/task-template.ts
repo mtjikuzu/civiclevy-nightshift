@@ -49,8 +49,8 @@ export function deterministicTaskPrompt(item: BacklogItem, options: TemplateOpti
       : "No explicit Given/When/Then bullets are listed; derive cases from the item description.";
 
   const goModRule = allowsGoModChanges(item)
-    ? "go.mod/go.sum may change only as the item allows; record why."
-    : "go.mod/go.sum unchanged (no new dependencies).";
+    ? "go.mod/go.sum may change only as the item allows; record why. Never add another go.mod, go.work or go.work.sum anywhere."
+    : "go.mod/go.sum unchanged (no new dependencies). Never add another go.mod, go.work or go.work.sum anywhere.";
 
   return `You are working in ${options.worktreePath}, a git worktree of ${options.productRepo} on branch ${options.branch}, freshly cut from origin/main. Work only in your current directory; never create git worktrees or branches and never write outside it. Do not commit, push, or change branches.
 
