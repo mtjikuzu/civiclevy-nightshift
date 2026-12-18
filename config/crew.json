@@ -46,7 +46,7 @@
     "baseUrl": "https://api.deepseek.com"
   },
   "budgets": {
-    "nightlyUsd": 15,
+    "nightlyUsd": 6,
     "planRunUsd": 0.25,
     "reportRunUsd": 0.25
   },
