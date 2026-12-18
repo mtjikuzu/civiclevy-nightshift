@@ -217,16 +217,36 @@ async function checkCoverage(
   return { name: "coverage", passed: coverage.passed, excerpt: coverageExcerpt(coverage) };
 }
 
+const ROOT_MODULE_FILES = ["go.mod", "go.sum"];
+const MODULE_FILE_PATTERN = /(^|\/)(go\.mod|go\.sum|go\.work|go\.work\.sum)$/;
+
+/**
+ * Root go.mod/go.sum may change only when the item allows it. Any other Go module or
+ * workspace file (a nested go.mod, go.work, go.work.sum) is never allowed: it would add
+ * a dependency while sidestepping the root go.mod rule.
+ */
 async function checkGoMod(
   runner: CommandRunner,
   worktreePath: string,
   timeoutMs: number,
   item: BacklogItem
 ): Promise<CheckResult> {
-  if (itemAllowsGoMod(item)) return { name: "go.mod/go.sum", passed: true, excerpt: "" };
   const diff = await runner.run({
     command: "git",
-    args: ["-C", worktreePath, "diff", "--name-only", "origin/main", "--", "go.mod", "go.sum"],
+    args: [
+      "-C",
+      worktreePath,
+      "diff",
+      "--name-only",
+      "origin/main",
+      "--",
+      "go.mod",
+      "go.sum",
+      ":(glob)**/go.mod",
+      ":(glob)**/go.sum",
+      ":(glob)**/go.work",
+      ":(glob)**/go.work.sum"
+    ],
     timeoutMs
   });
   if (diff.exitCode !== 0) {
@@ -236,9 +256,34 @@ async function checkGoMod(
       excerpt: shortExcerpt(diff, "git diff go.mod/go.sum failed")
     };
   }
-  const changed = diff.stdout.trim();
-  if (changed === "") return { name: "go.mod/go.sum", passed: true, excerpt: "" };
-  return { name: "go.mod/go.sum", passed: false, excerpt: `changed: ${changed.slice(0, 500)}` };
+  const untracked = await runner.run({
+    command: "git",
+    args: ["-C", worktreePath, "ls-files", "--others", "--exclude-standard"],
+    timeoutMs
+  });
+  if (untracked.exitCode !== 0) {
+    return {
+      name: "go.mod/go.sum",
+      passed: false,
+      excerpt: shortExcerpt(untracked, "git ls-files failed")
+    };
+  }
+  const changed = [
+    ...new Set([
+      ...parseGitFileList(diff.stdout),
+      ...parseGitFileList(untracked.stdout).filter((path) => MODULE_FILE_PATTERN.test(path))
+    ])
+  ];
+  const sideFiles = changed.filter((path) => !ROOT_MODULE_FILES.includes(path));
+  if (sideFiles.length > 0) {
+    return {
+      name: "go.mod/go.sum",
+      passed: false,
+      excerpt: `side module or workspace files are not allowed; declare dependencies in the root go.mod: ${sideFiles.join(", ")}`.slice(0, 600)
+    };
+  }
+  if (changed.length === 0 || itemAllowsGoMod(item)) return { name: "go.mod/go.sum", passed: true, excerpt: "" };
+  return { name: "go.mod/go.sum", passed: false, excerpt: `changed: ${changed.join("\n").slice(0, 500)}` };
 }
 
 function parseGitFileList(output: string): string[] {

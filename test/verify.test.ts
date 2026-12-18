@@ -225,6 +225,23 @@ describe("verify worktree", () => {
     );
   });
 
+  it("fails side module and workspace files even when the item allows go.mod changes", async () => {
+    const allowedItem = { ...item, description: "This item adds the only new dependency." };
+    const tracked = await runVerify({ goModDiff: ok("go.mod\n_deps/go.mod\ngo.work\n") }, allowedItem);
+    const trackedCheck = tracked.checks.find((check) => check.name === "go.mod/go.sum");
+    expect(trackedCheck?.passed).toBe(false);
+    expect(trackedCheck?.excerpt).toContain("_deps/go.mod, go.work");
+
+    const untracked = await runVerify({ untracked: ok("_deps/go.mod\n_deps/go.sum\ninternal/new/x.go\n") }, allowedItem);
+    const untrackedCheck = untracked.checks.find((check) => check.name === "go.mod/go.sum");
+    expect(untrackedCheck?.passed).toBe(false);
+    expect(untrackedCheck?.excerpt).toContain("_deps/go.mod, _deps/go.sum");
+    expect(untrackedCheck?.excerpt).not.toContain("x.go");
+
+    const untrackedSource = await runVerify({ untracked: ok("internal/new/x.go\n") });
+    expect(untrackedSource.checks.find((check) => check.name === "go.mod/go.sum")?.passed).toBe(true);
+  });
+
   it("detects edits to applied migrations and allows new migration files", async () => {
     const edited = await runVerify({
       migrationsDiff: ok(`${MIGRATIONS_DIR}/00001_init.sql\n${MIGRATIONS_DIR}/00002_new.sql\n`)
