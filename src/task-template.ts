@@ -79,6 +79,8 @@ All pass from ${options.worktreePath}:
 - golangci-lint run reports 0 issues
 - CGO_ENABLED=1 CIVICLEVY_REQUIRE_DB=1 CIVICLEVY_TEST_DATABASE_URL="postgres:///postgres?host=/var/run/postgresql" go test -count=1 -race -coverprofile=coverage.out ./... passes
 - go tool cover shows every package at 85% or more, and new packages at 90% or more
+- go tool cover -func=coverage.out shows every function you added or changed at 90% or more, including its error, disabled and not-found paths (SonarCloud gates new code at 80% by line and reads lower than package totals)
+- every function you added or changed stays at cognitive complexity 15 or less (SonarCloud rule go:S3776 counts nesting, not just branches); split long handlers and services into small helpers from the start
 - ${goModRule}
 - no applied migration under internal/store/migrations/ is edited
 - no new nolint or t.Skip
