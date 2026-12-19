@@ -87,7 +87,7 @@ No nolint, no new dependencies unless allowed. Do not download tools or compiler
 
 ## Shell rules
 
-Single unchained commands; no $(...), no pipes into interpreters, no eval, no go run, no python, no curl or wget. Never read anything under /home/night/.config, /home/night/.ssh, or credentials files.
+When you call the shell tool, never pass a \`shell\` argument at all; leave it out entirely (values like "bash" are rejected and waste the run). Single unchained commands; no $(...), no pipes into interpreters, no eval, no go run, no python, no curl or wget. Never read anything under /home/night/.config, /home/night/.ssh, or credentials files.
 
 When everything is green, finish with a short summary: files added or changed, how each ${item.id} case is covered, and per-package coverage. Then stop and wait; do not start further work.
 `;
