@@ -21,6 +21,7 @@ describe("tirion build step", () => {
         PATH: "/bin",
         HOME: "/home/n",
         DEEPSEEK_API_KEY: "sk-secret",
+        OPENFERENCE_API_KEY: "of-secret",
         CIVICLEVY_TEST_DATABASE_URL: "postgres:///postgres",
         AWS_SECRET_ACCESS_KEY: "nope",
         EMPTY: ""
@@ -29,6 +30,7 @@ describe("tirion build step", () => {
       PATH: "/bin",
       HOME: "/home/n",
       DEEPSEEK_API_KEY: "sk-secret",
+      OPENFERENCE_API_KEY: "of-secret",
       CIVICLEVY_TEST_DATABASE_URL: "postgres:///postgres"
     });
   });

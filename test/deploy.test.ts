@@ -15,6 +15,7 @@ describe("deployment artifacts", () => {
       "Environment=PATH=/home/night/.local/bin:/usr/local/go/bin:/home/night/go/bin:/usr/local/bin:/usr/bin:/bin"
     );
     expect(unit).toContain("EnvironmentFile=/home/night/.config/nightwatch/deepseek.env");
+    expect(unit).toContain("EnvironmentFile=-/home/night/.config/nightwatch/openference.env");
     expect(unit).toContain("WorkingDirectory=/home/night/work/civiclevy-nightshift");
     expect(unit).toContain("ExecStart=/usr/bin/npm start");
     expect(unit).toContain("KillMode=control-group");
