@@ -51,6 +51,8 @@ describe("task template", () => {
     expect(prompt).toContain("go test -count=1 -race -coverprofile=coverage.out ./...");
     expect(prompt).toContain("go.mod/go.sum unchanged");
     expect(prompt).toContain("no new nolint or t.Skip");
+    expect(prompt).toContain("every function you added or changed at 90% or more");
+    expect(prompt).toContain("cognitive complexity 15 or less");
   });
 
   it("handles roadmap items, default out-of-scope text and go.mod allowance", async () => {
