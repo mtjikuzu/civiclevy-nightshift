@@ -38,7 +38,13 @@
     "R12c",
     "R13a",
     "R13b",
-    "R14a"
+    "R14a",
+    "E11c",
+    "E12a",
+    "E12b",
+    "E12c",
+    "E12d",
+    "E12e"
   ],
   "models": {
     "plan": "deepseek-v4-flash",
