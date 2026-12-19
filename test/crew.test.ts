@@ -1412,5 +1412,7 @@ describe("crew integration", () => {
     });
     const redactor = createCrewRedactor({ DEEPSEEK_API_KEY: "plainsecretvalue" });
     expect(redactor.redactString("secret plainsecretvalue")).toBe("secret [REDACTED]");
+    const openference = createCrewRedactor({ OPENFERENCE_API_KEY: "openferencevalue" });
+    expect(openference.redactString("key openferencevalue")).toBe("key [REDACTED]");
   });
 });

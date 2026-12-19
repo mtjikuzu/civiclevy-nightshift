@@ -9,6 +9,7 @@ export const TIRION_ENV_ALLOWLIST = [
   "PATH",
   "HOME",
   "DEEPSEEK_API_KEY",
+  "OPENFERENCE_API_KEY",
   "CIVICLEVY_TEST_DATABASE_URL"
 ] as const;
 
