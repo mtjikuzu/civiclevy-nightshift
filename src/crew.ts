@@ -1048,6 +1048,6 @@ export function createCrewPaths(options: {
 
 export function createCrewRedactor(env: Record<string, string | undefined>): Redactor {
   return createRedactor({
-    knownSecrets: [env.DEEPSEEK_API_KEY, env.OPENFERENCE_API_KEY, env.SONAR_TOKEN, env.GH_TOKEN, env.GITHUB_TOKEN]
+    knownSecrets: [env.DEEPSEEK_API_KEY, env.COMMANDCODE_API_KEY, env.SONAR_TOKEN, env.GH_TOKEN, env.GITHUB_TOKEN]
   });
 }

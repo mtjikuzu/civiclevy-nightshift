@@ -21,6 +21,7 @@ describe("tirion build step", () => {
         PATH: "/bin",
         HOME: "/home/n",
         DEEPSEEK_API_KEY: "sk-secret",
+        COMMANDCODE_API_KEY: "cc-secret",
         OPENFERENCE_API_KEY: "of-secret",
         CIVICLEVY_TEST_DATABASE_URL: "postgres:///postgres",
         AWS_SECRET_ACCESS_KEY: "nope",
@@ -30,7 +31,7 @@ describe("tirion build step", () => {
       PATH: "/bin",
       HOME: "/home/n",
       DEEPSEEK_API_KEY: "sk-secret",
-      OPENFERENCE_API_KEY: "of-secret",
+      COMMANDCODE_API_KEY: "cc-secret",
       CIVICLEVY_TEST_DATABASE_URL: "postgres:///postgres"
     });
   });
@@ -181,7 +182,7 @@ describe("tirion build step", () => {
         expect(request.cwd).toBe("/wt/r6d");
         expect(request.stdin).toBe("");
         expect(request.timeoutMs).toBe(2700000);
-        expect(request.env).toEqual({ PATH: "/bin", HOME: "/home/n", DEEPSEEK_API_KEY: "sk-key" });
+        expect(request.env).toEqual({ PATH: "/bin", HOME: "/home/n", DEEPSEEK_API_KEY: "sk-key", COMMANDCODE_API_KEY: "cc-key" });
         expect(request.args).toContain("--session-id");
         clock.advance(5000);
         return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
@@ -196,7 +197,7 @@ describe("tirion build step", () => {
         resultFile,
         taskFile,
         promptFile: taskFile,
-        env: { PATH: "/bin", HOME: "/home/n", DEEPSEEK_API_KEY: "sk-key", OTHER: "x" },
+        env: { PATH: "/bin", HOME: "/home/n", DEEPSEEK_API_KEY: "sk-key", COMMANDCODE_API_KEY: "cc-key", OPENFERENCE_API_KEY: "of-key" },
         clock,
         startedAt: new Date("2025-05-01T22:00:00.000Z"),
         readResultFile: async () => ({
