@@ -1,4 +1,4 @@
-import type { CommandRunner } from "./command.js";
+import type { CommandResult, CommandRunner } from "./command.js";
 import type { Redactor } from "./redact.js";
 import type { SonarService } from "./sonar.js";
 import type { BacklogItem, BuildResult, VerifyResult } from "./types.js";
@@ -28,6 +28,7 @@ export interface ShipResult {
   sonarGate: string | null;
   commitCreated: boolean;
   reason?: string;
+  deferred?: boolean;
 }
 
 function excerptOf(result: { stdout: string; stderr: string; exitCode: number }): string {
@@ -72,17 +73,18 @@ ${checkLines || "- none"}
 `;
 }
 
-export function parseExistingPr(stdout: string): { number: number | null; url: string | null } | null {
+// Only a valid empty list confirms that creating a pull request is safe.
+export function parseExistingPr(stdout: string): { number: number | null; url: string | null } | null | undefined {
   try {
     const parsed = JSON.parse(stdout) as unknown;
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-    const first = parsed[0] as Record<string, unknown>;
-    return {
-      number: typeof first.number === "number" ? first.number : null,
-      url: typeof first.url === "string" ? first.url : null
-    };
+    if (!Array.isArray(parsed)) return undefined;
+    if (parsed.length === 0) return null;
+    const first = parsed[0];
+    const number = Number.isSafeInteger(first?.number) && first.number > 0 ? first.number : null;
+    const url = typeof first?.url === "string" && first.url.trim() ? first.url : null;
+    return number === null && url === null ? undefined : { number, url };
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -90,6 +92,12 @@ export function parsePrUrl(stdout: string): { url: string | null; number: number
   const match = /(https?:\/\/\S+\/pull\/(\d+))/.exec(stdout);
   if (!match) return { url: null, number: null };
   return { url: match[1] ?? null, number: Number.parseInt(match[2] ?? "", 10) };
+}
+
+function lookupFailure(result: CommandResult): string {
+  if (result.timedOut) return "timed out";
+  if (result.cancelled) return "cancelled";
+  return result.exitCode === 0 ? "invalid response" : excerptOf(result);
 }
 
 /** Commits, pushes, opens one PR per branch (idempotent on resume) and records the Sonar gate. */
@@ -102,20 +110,31 @@ export async function shipItem(options: ShipOptions): Promise<ShipResult> {
     cwd: worktreePath,
     timeoutMs
   });
-  if (existingList.exitCode === 0) {
-    const existing = parseExistingPr(existingList.stdout);
-    if (existing) {
-      const sonarGate =
-        existing.number !== null ? await options.sonar.qualityGate(existing.number).catch(() => null) : null;
-      return {
-        shipped: true,
-        existing: true,
-        prUrl: existing.url,
-        prNumber: existing.number,
-        sonarGate,
-        commitCreated: false
-      };
-    }
+  const failed = existingList.exitCode !== 0 || existingList.timedOut || existingList.cancelled;
+  const existing = failed ? undefined : parseExistingPr(existingList.stdout);
+  if (existing === undefined) {
+    return {
+      shipped: false,
+      existing: false,
+      prUrl: null,
+      prNumber: null,
+      sonarGate: null,
+      commitCreated: false,
+      deferred: true,
+      reason: options.redactor.redactString(`gh pr list failed: ${lookupFailure(existingList)}`)
+    };
+  }
+  if (existing) {
+    const sonarGate =
+      existing.number !== null ? await options.sonar.qualityGate(existing.number).catch(() => null) : null;
+    return {
+      shipped: true,
+      existing: true,
+      prUrl: existing.url,
+      prNumber: existing.number,
+      sonarGate,
+      commitCreated: false
+    };
   }
 
   const inspection = await inspectWorktreeChanges({ runner, worktreePath, timeoutMs });

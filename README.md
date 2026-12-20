@@ -17,7 +17,13 @@ For each cycle the crew appends the step outcome to the night log and checkpoint
 6. **Patrol** — when nothing is pickable or the nightly spend cap is reached, runs the product test suite on `origin/main`, records failures or flakes, fetches open SonarQube issues for main, logs a heartbeat line and sleeps until the next patrol (default 10 minutes) or clock-out.
 7. **Report** — at clock-out writes `runs/<night-date>/report.md` and `runs/<night-date>/report.html` from the saved night log only: what went wrong first, items shipped with PR links and test counts, items rolled back and why, cost per item and total, time per item, patrol findings and a "Needs you" list. The report agent may add a numeral-free opening note; every number comes from the log.
 
-Durability: the append-only log is `runs/<night-date>/events.jsonl` (every line has timestamp, step, item and outcome, with key-like values redacted), the atomic checkpoint is `state/night.json` (written after every step and safe to resume at any step), and `state/crew.pid` refuses a second concurrent crew. A crashed build resumes its recorded Tirion session with `--resume <id> --resume-existing` instead of paying twice.
+## Crash recovery
+
+- **Scheduler.** `state/crew.pid` prevents concurrent nights. The crew resumes the same night from the atomic `state/night.json` checkpoint and the redacted, append-only `runs/<night-date>/events.jsonl`. An interrupted build resumes its Tirion session with `--resume <id> --resume-existing`.
+- **Omega 1.4.2.** The planner and reporter call `runAgent` with `tools: []`. The runtime resolves default tool journals, but there are no tool calls to replay. Tirion uses `CommandSubagentRunner` directly through `LocalSandbox`, outside the journal. Night Shift therefore configures no journal or tool annotations.
+- **Workflow boundary.** Night Shift has no `defineWorkflow` or `toolStep`. In an Omega workflow, a persistent checkpointer with a stable `threadId` skips completed supersteps. A journal configured on `createOmega` replays finished tools in an interrupted superstep and blocks uncertain side effects. Without it, interrupted tools can run again. Only genuinely read-only or idempotent tools should opt into retries.
+- **Shipping.** The crew checks the deterministic `night/<item-id-lowercase>` branch before committing, pushing and creating a pull request in sequence. It reuses an open pull request. An inconclusive lookup defers the item for the night without consuming a failure. A logged shipment prevents another push or fix round on restart. Interrupted checks go to morning review.
+- **Catch-up and reports.** Catch-up skips branches that contain the main revision, checks the open pull request and head again before pushing, and records fix attempts before launch. Reports reuse a logged summary and overwrite the same Markdown and HTML paths.
 
 ## Starting a night
 

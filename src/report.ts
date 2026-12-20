@@ -65,7 +65,7 @@ export interface ReportData {
   heartbeatCount: number;
 }
 
-const BAD_OUTCOMES = new Set(["failed", "error", "timed_out", "blocked", "request_cap"]);
+const BAD_OUTCOMES = new Set(["failed", "deferred", "error", "timed_out", "blocked", "request_cap"]);
 
 function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
@@ -388,6 +388,7 @@ export function buildReportData(events: readonly NightEvent[], night: string): R
   const catchUps = events.filter((event) => event.step === "catch-up" || event.step === "catch-up-fix");
   const merged = new Set(events.filter((event) => event.step === "siblings").flatMap((event) => event.merged));
   const needsYou = [
+    ...events.filter((event) => event.step === "ship" && event.outcome === "deferred").map(describeProblem),
     ...catchUps.filter((event) => event.outcome === "failed").map(describeProblem),
     ...shippedNeedsYou(shipped.filter((entry) => !merged.has(entry.prNumber))),
     ...postShipNeedsYou(finalGates),
