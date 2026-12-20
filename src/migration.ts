@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { CrewDependencies } from "./crew.js";
 import { withStateLock, writeFileAtomic } from "./state.js";
 import { MIGRATIONS_DIR } from "./verify.js";
@@ -13,7 +13,7 @@ interface Reservation {
 type Context = Pick<CrewDependencies, "paths" | "config" | "runner" | "clock">;
 
 function recordPath(deps: Context): string {
-  return join(dirname(deps.paths.stateFile), "migrations.json");
+  return join(deps.paths.stateDir, "migrations.json");
 }
 
 export async function reservations(deps: Context): Promise<Reservation[]> {

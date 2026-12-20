@@ -6,7 +6,7 @@ import { releaseMigration, reserveMigration } from "./migration.js";
 import { NightLog } from "./night-log.js";
 import { planDispatch } from "./overlap.js";
 import { writeReportFiles } from "./report.js";
-import { acquirePidfile, readCheckpoint } from "./state.js";
+import { acquirePidfile } from "./state.js";
 
 async function catchUp(deps: CrewDependencies, print: (line: string) => void) {
   const { paths, clock } = deps;
@@ -17,10 +17,10 @@ async function catchUp(deps: CrewDependencies, print: (line: string) => void) {
   try {
     const backlog = await resolveBacklog(deps, paths);
     const { outcomes } = await syncCrew({ deps, log, runDir, backlog }, true);
-    const checkpoint = await readCheckpoint(paths.stateFile);
+    const events = await log.read();
+    const summary = events.find((event) => event.step === "report" && typeof event.summary === "string")?.summary;
     await writeReportFiles({
-      reportDir: runDir, night, events: await log.read(),
-      summary: checkpoint?.night === night ? checkpoint.reportSummary ?? null : null
+      reportDir: runDir, night, events, summary: typeof summary === "string" ? summary : null
     });
     print(JSON.stringify(outcomes, null, 2));
     return outcomes.some((event) => event.outcome === "failed") ? 1 : 0;

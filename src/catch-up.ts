@@ -118,7 +118,13 @@ async function isCurrent(deps: CrewDependencies, pull: Pull, main: string) {
   return true;
 }
 
-async function catchUpOne(ctx: Context, pull: Pull, main: string) {
+export interface CatchUpJob {
+  pull: Pull;
+  main: string;
+  itemId: string;
+}
+
+export async function catchUpOne(ctx: Context, { pull, main }: CatchUpJob) {
   const { deps, log } = ctx;
   const item = itemFor(ctx, pull);
   const path = join(deps.paths.worktreeRoot, "catch-up-" + randomUUID());
@@ -176,7 +182,7 @@ async function releaseClosed(ctx: Context, crew: Pull[]) {
 }
 
 async function observe(ctx: Context, manual: boolean) {
-  const { deps, log } = ctx;
+  const { deps } = ctx;
   const crew = await listPulls(deps);
   const open = crew.filter((pull) => pull.state === "OPEN");
   const merged = crew.filter((pull) => pull.state === "MERGED");
@@ -187,7 +193,7 @@ async function observe(ctx: Context, manual: boolean) {
   // Ignore historical merges on first use unless a sibling was already open at merge time.
   const siblingMerged = fresh.some((pull) =>
     observations.length > 0 || open.some((other) => other.createdAt <= (pull.closedAt ?? "")));
-  const outcomes = [];
+  const jobs: CatchUpJob[] = [];
   const shouldCatchUp = open.length > 0 && (manual || siblingMerged);
   // Publish the new main ref before freeing a merged number. A concurrent
   // reservation may have fetched the previous tip and still be waiting for the lock.
@@ -195,25 +201,37 @@ async function observe(ctx: Context, manual: boolean) {
   await releaseClosed(ctx, crew);
   if (shouldCatchUp) {
     const main = await checkedGit(deps, deps.paths.productRepo, "rev-parse", "origin/main");
-    for (const pull of open) outcomes.push(await catchUpOne(ctx, pull, main));
-  }
-  if (fresh.length || !observations.length) {
-    await log.append({ step: "siblings", item: null, outcome: "observed", merged: fresh.map((pull) => pull.number) });
+    for (const pull of open) jobs.push({ pull, main, itemId: itemFor(ctx, pull).id });
   }
   return {
     available: true,
     inFlight: open.map((pull) => itemFor(ctx, pull).id),
     merged: merged.map((pull) => itemFor(ctx, pull).id),
     changed: fresh.length > 0,
-    outcomes
+    jobs,
+    observed: fresh.length || !observations.length ? fresh.map((pull) => pull.number) : undefined
   };
 }
 
-export async function syncCrew(ctx: Context, manual = false) {
+export async function discoverCrew(ctx: Context, manual = false) {
   try {
     return await observe(ctx, manual);
   } catch (error) {
     const event = await ctx.log.append({ step: "catch-up", item: null, outcome: "failed", reason: String(error) });
-    return { available: false, inFlight: [], merged: [], changed: false, outcomes: [event] };
+    return { available: false, inFlight: [], merged: [], changed: false, jobs: [], observed: undefined, event };
   }
+}
+
+export async function recordObservation(ctx: Context, merged?: number[]) {
+  if (merged) await ctx.log.append({ step: "siblings", item: null, outcome: "observed", merged });
+}
+
+/** The daytime command runs the same jobs directly, under the crew pidfile. */
+export async function syncCrew(ctx: Context, manual = false) {
+  const siblings = await discoverCrew(ctx, manual);
+  const outcomes = [];
+  if ("event" in siblings) outcomes.push(siblings.event);
+  for (const job of siblings.jobs) outcomes.push(await catchUpOne(ctx, job));
+  await recordObservation(ctx, siblings.observed);
+  return { ...siblings, outcomes };
 }

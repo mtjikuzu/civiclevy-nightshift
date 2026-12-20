@@ -1,310 +1,18 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { CommandRequest, CommandResult, CommandRunner } from "../src/command.js";
 import { formatNightDate } from "../src/clock.js";
-import { createCrewPaths, createCrewRedactor, runCrewNight, type CrewDependencies } from "../src/crew.js";
+import { createCrewPaths, createCrewRedactor, runCrewNight } from "../src/crew.js";
 import { runDayCommand } from "../src/day.js";
-import { reservations } from "../src/migration.js";
-import type { PlanDependencies } from "../src/plan.js";
-import type { ReportAgentRunner } from "../src/report.js";
+import { reservations, reserveMigration } from "../src/migration.js";
 import type { SonarService } from "../src/sonar.js";
-import { PidLockError, readCheckpoint, writeCheckpoint } from "../src/state.js";
-import type { BacklogItem, Checkpoint, CrewConfig, NightEvent } from "../src/types.js";
-import { FakeClock, FakeSleeper, fail, ok, runnerFrom, withTempDir, type RecordingRunner } from "./helpers.js";
+import { PidLockError } from "../src/state.js";
+import type { NightEvent } from "../src/types.js";
+import { fail, ok, withTempDir } from "./helpers.js";
 
-const TEST_OUTPUT = [
-  "--- PASS: TestA (0.00s)",
-  "--- PASS: TestB (0.01s)",
-  "ok  example.com/app/internal/old\t0.2s\tcoverage: 91.0% of statements",
-  "ok  example.com/app/internal/new\t0.2s\tcoverage: 95.0% of statements"
-].join("\n");
-
-const r6dItem: BacklogItem = {
-  id: "R6d",
-  title: "Amend the same profile",
-  source: "build-pack",
-  estimateMinutes: 35,
-  dependencies: ["R6c"],
-  description: "Use the application workflow for allowed profile changes.",
-  cases: ["Given an approved address, when a new address is proposed, then the old address stays effective."],
-  order: 0
-};
-
-const r7aItem: BacklogItem = {
-  id: "R7a",
-  title: "Record the tax rate",
-  source: "build-pack",
-  estimateMinutes: 20,
-  dependencies: [],
-  description: "Record a tax rate for a levy.",
-  cases: ["Given a levy, when a tax rate is recorded, then the levy uses it."],
-  order: 1
-};
-
-const r10cItem: BacklogItem = {
-  id: "R10c",
-  title: "Convert without duplication",
-  source: "build-pack",
-  estimateMinutes: 30,
-  dependencies: ["R6d"],
-  description: "Convert a verified pass into a permanent party.",
-  cases: ["Given a verified pass, when it is converted, then one party exists."],
-  order: 2
-};
-
-interface HarnessOptions {
-  items?: BacklogItem[];
-  configOverrides?: Partial<CrewConfig>;
-  envOverrides?: Record<string, string | undefined>;
-  existingPr?: boolean;
-  gofmtFail?: boolean;
-  gofmtFailCount?: number;
-  shipCreateFail?: boolean;
-  tirionImpl?: (request: CommandRequest, resultFile: string) => Promise<CommandResult> | CommandResult;
-  planAgentRunner?: PlanDependencies["agentRunner"];
-  reportAgentRunner?: ReportAgentRunner;
-  clockStart?: string;
-  untilMinutes?: number;
-  state?: Checkpoint;
-  writeEvents?: string;
-  isAlive?: (pid: number) => boolean;
-  extraRunner?: (request: CommandRequest) => CommandResult | undefined;
-}
-
-interface Harness {
-  deps: CrewDependencies;
-  clock: FakeClock;
-  sleeper: FakeSleeper;
-  start: Date;
-  night: string;
-  runDir: string;
-  tirionRequests: CommandRequest[];
-  runner: RecordingRunner;
-  tirionRunner: RecordingRunner;
-  worktreeRoot: string;
-}
-
-async function createHarness(dir: string, options: HarnessOptions = {}): Promise<Harness> {
-  const start = new Date(options.clockStart ?? "2025-05-01T22:00:00.000Z");
-  const clock = new FakeClock(start);
-  const sleeper = new FakeSleeper(clock);
-  const night = formatNightDate(start);
-  const until = new Date(start.getTime() + (options.untilMinutes ?? 10) * 60_000).toISOString();
-  const worktreeRoot = options.configOverrides?.worktreeRoot ?? join(dir, "worktrees");
-  const config: CrewConfig = {
-    productRepo: "/product/repo",
-    worktreeRoot,
-    sharedInfrastructure: [],
-    hotPaths: [],
-    itemPaths: {},
-    completedItems: ["R6c"],
-    models: { plan: "deepseek-v4-flash", report: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" },
-    budgets: { nightlyUsd: 6, planRunUsd: 0.25, reportRunUsd: 0.25 },
-    timeouts: { tirionSeconds: 60, commandSeconds: 30 },
-    patrolIntervalMinutes: 10,
-    defaultHours: 1,
-    maxItemFailures: 2,
-    tirionMaxModelRequests: 250,
-    ...options.configOverrides
-  };
-  const paths = createCrewPaths({
-    repoRoot: dir,
-    productRepo: config.productRepo,
-    worktreeRoot: config.worktreeRoot
-  });
-  const runDir = join(paths.runsDir, night);
-
-  const env: Record<string, string | undefined> = {
-    DEEPSEEK_API_KEY: "sk-testsky1234567890",
-    CIVICLEVY_TEST_DATABASE_URL: "postgres:///postgres?host=/var/run/postgresql",
-    PATH: "/bin",
-    HOME: "/home/night",
-    NIGHT_UNTIL: until,
-    UNLISTED_SECRET: "should-not-reach-tirion",
-    ...options.envOverrides
-  };
-
-  const tirionRequests: CommandRequest[] = [];
-  const tirionRunner = runnerFrom(async (request: CommandRequest): Promise<CommandResult> => {
-    tirionRequests.push(request);
-    const resultFileIndex = request.args?.indexOf("--result-file") ?? -1;
-    const resultFile = resultFileIndex >= 0 ? (request.args?.[resultFileIndex + 1] ?? "") : "";
-    if (options.tirionImpl) return options.tirionImpl(request, resultFile);
-    if (resultFile !== "") {
-      await mkdir(dirname(resultFile), { recursive: true });
-      await writeFile(
-        resultFile,
-        JSON.stringify({
-          usage: { turn: { estimated_usd_micros: 1_000_000 } },
-          outcome: { status: "completed" },
-          exit_classification: "success",
-          tools: { calls: [{ name: "bash" }] },
-          final_text: "All tests pass."
-        }),
-        "utf8"
-      );
-    }
-    clock.advance(2000);
-    return ok();
-  });
-
-  let gofmtFailuresRemaining = options.gofmtFailCount ?? 0;
-  const runner = runnerFrom((request: CommandRequest): CommandResult => {
-    const extra = options.extraRunner?.(request);
-    if (extra !== undefined) return extra;
-    const args = request.args ?? [];
-    if (request.command === "gofmt") {
-      if (options.gofmtFail) return ok("main.go\n");
-      if (gofmtFailuresRemaining > 0) {
-        gofmtFailuresRemaining -= 1;
-        return ok("main.go\n");
-      }
-      return ok("");
-    }
-    if (request.command === "golangci-lint") return ok("0 issues.\n");
-    if (request.command === "go") {
-      if (args[0] === "vet") return ok("");
-      if (args[0] === "test") return ok(TEST_OUTPUT);
-      return fail("unexpected go command");
-    }
-    if (request.command === "git") {
-      if (args.includes("fetch")) return ok();
-      if (args.includes("--no-merged")) return ok("");
-      if (args.includes("worktree") && args.includes("list")) {
-        return ok("worktree /product/repo\nHEAD abc\nworktree /product/repo/r6d\n");
-      }
-      if (args.includes("remove") || args.includes("branch")) return fail("not found");
-      if (args.includes("add") || args.includes("merge") || args.includes("commit") || args.includes("push")) {
-        return ok();
-      }
-      if (args.includes("ls-tree")) {
-        return args.includes("internal/store/migrations")
-          ? ok("internal/store/migrations/00001_init.sql\n")
-          : ok("internal/old/main.go\n");
-      }
-      if (args.includes("diff")) {
-        return args.includes("--raw")
-          ? ok(":100644 100644 0000000 0000000 M\tmain.go\n")
-          : ok("");
-      }
-      if (args.includes("ls-files")) return ok("");
-      if (args.includes("status")) return ok(" M main.go\n");
-      return fail(`unexpected git ${args.join(" ")}`);
-    }
-    if (request.command === "gh") {
-      if (args[1] === "list") {
-        return ok(
-          options.existingPr
-            ? '[{"number":7,"url":"https://github.com/mtjikuzu/civiclevy/pull/7"}]'
-            : "[]"
-        );
-      }
-      if (args[1] === "create") {
-        return options.shipCreateFail
-          ? fail("create failed")
-          : ok("https://github.com/mtjikuzu/civiclevy/pull/77\n");
-      }
-      if (args[1] === "view") {
-        return ok(
-          JSON.stringify({
-            statusCheckRollup: [
-              { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS", title: "", detailsUrl: "" }
-            ]
-          })
-        );
-      }
-      if (args[1] === "checks") {
-        return ok(
-          JSON.stringify([{ name: "ci", state: "SUCCESS", bucket: "pass", description: "", link: "" }])
-        );
-      }
-    }
-    return fail(`unexpected ${request.command} ${args.join(" ")}`);
-  });
-
-  if (options.state) {
-    await writeCheckpoint(paths.stateFile, options.state);
-  }
-  if (options.writeEvents) {
-    await mkdir(runDir, { recursive: true });
-    await writeFile(join(runDir, "events.jsonl"), options.writeEvents, "utf8");
-  }
-
-  let sessionCounter = 0;
-  const deps: CrewDependencies = {
-    config,
-    paths,
-    clock,
-    sleeper,
-    runner,
-    tirionRunner,
-    sonar: {
-      async qualityGate() {
-        return "OK";
-      },
-      async openIssues() {
-        return { available: true, count: 1, issues: [] };
-      }
-    },
-    redactor: createCrewRedactor(env),
-    env,
-    planAgentRunner: options.planAgentRunner ?? (async () => ({ content: "MODEL TASK FOR R6d", costUsd: 0.1 })),
-    reportAgentRunner: options.reportAgentRunner ?? (async () => ({ content: "Quiet night, nothing failed.", costUsd: 0.05 })),
-    loadBacklogImpl: async () => options.items ?? [r6dItem],
-    newSessionId: () => `sess-${(sessionCounter += 1)}`,
-    pid: 4242,
-    isAlive: options.isAlive ?? (() => false)
-  };
-
-  return { deps, clock, sleeper, start, night, runDir, tirionRequests, runner, tirionRunner, worktreeRoot };
-}
-
-async function readEvents(runDir: string): Promise<NightEvent[]> {
-  const raw = await readFile(join(runDir, "events.jsonl"), "utf8");
-  return raw
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as NightEvent);
-}
-
-function checkpointBase(night: string, start: Date, step: Checkpoint["step"]): Checkpoint {
-  const iso = start.toISOString();
-  return {
-    night,
-    step,
-    startedAt: iso,
-    updatedAt: iso,
-    retryCount: 0,
-    item: r6dItem
-  };
-}
-
-function buildResult() {
-  return {
-    status: "succeeded" as const,
-    exitCode: 0,
-    costUsd: 1,
-    costKnown: true,
-    outcomeStatus: "completed",
-    exitClassification: "success",
-    toolCalls: [],
-    finalText: "All tests pass.",
-    excerpt: "",
-    durationMs: 2000,
-    requestCapReached: false,
-    maxModelRequests: 250
-  };
-}
-
-function verifyPassed() {
-  return {
-    passed: true,
-    checks: [{ name: "gofmt", passed: true, excerpt: "" }],
-    testCount: 7,
-    durationMs: 100
-  };
-}
+import {
+  createHarness, readEvents, r6dItem, r7aItem, r10cItem, type HarnessOptions, type Harness
+} from "./crew-harness.js";
 
 describe("crew integration", () => {
   it("runs a full happy night, ships one PR, patrols and writes the report from the log", async () => {
@@ -385,7 +93,7 @@ describe("crew integration", () => {
       expect(markdown).toContain("+02:00");
       expect(markdown).not.toContain("2025-05-01T22:00:00.000Z");
 
-      const cp = await readCheckpoint(h.deps.paths.stateFile);
+      const cp = result.checkpoint;
       expect(cp).toMatchObject({
         step: "done",
         reportLogged: true,
@@ -438,148 +146,19 @@ describe("crew integration", () => {
       expect(markdown).toContain("## Items rolled back");
       expect(markdown).toContain("R6d: failed after retry: gofmt");
       expect(markdown).toContain("Item R6d is blocked");
-      expect((await readCheckpoint(h.deps.paths.stateFile))?.step).toBe("done");
+      expect(result.checkpoint.step).toBe("done");
     });
   });
 
-  it("records the session id before launch so a restart resumes the same Tirion session", async () => {
+  it("reuses a checked open pull request without creating or pushing again", async () => {
     await withTempDir(async (dir) => {
-      const h = await createHarness(dir, {
-        tirionImpl: () => {
-          throw new Error("simulated kill");
-        }
+      const h = await createHarness(dir, { existingPr: true });
+      await runCrewNight(h.deps);
+      expect(h.runner.requests.some(({ args }) => args?.includes("push") || args?.includes("create"))).toBe(false);
+      expect((await readEvents(h.runDir)).find((event) => event.step === "ship")).toMatchObject({
+        outcome: "shipped", existing: true
       });
-      await expect(runCrewNight(h.deps)).rejects.toThrow("simulated kill");
-      const afterCrash = await readCheckpoint(h.deps.paths.stateFile);
-      expect(afterCrash).toMatchObject({
-        step: "build",
-        sessionId: "sess-1",
-        buildLaunched: true,
-        worktreeCreated: true
-      });
-      const eventsAfterCrash = await readEvents(h.runDir);
-      expect(eventsAfterCrash.some((event) => event.outcome === "session_recorded")).toBe(true);
-      expect(eventsAfterCrash.some((event) => event.step === "build" && event.outcome === "succeeded")).toBe(false);
-      // pidfile released after the failure
-      await expect(readFile(h.deps.paths.pidFile, "utf8")).rejects.toThrow();
-
-      // Restart with a working Tirion runner and the same state.
-      const resumedRequests: CommandRequest[] = [];
-      const resumedTirion = runnerFrom(async (request: CommandRequest) => {
-        resumedRequests.push(request);
-        expect(request.args).toContain("--resume");
-        expect(request.args).toContain("--resume-existing");
-        expect(request.args).toContain("sess-1");
-        const resultFile = request.args?.[(request.args.indexOf("--result-file") ?? 0) + 1] ?? "";
-        await mkdir(dirname(resultFile), { recursive: true });
-        await writeFile(
-          resultFile,
-          JSON.stringify({
-            usage: { turn: { estimated_usd_micros: 1_000_000 } },
-            outcome: { status: "completed" },
-            exit_classification: "success",
-            tools: { calls: 1 },
-            final_text: "Finished after resume."
-          }),
-          "utf8"
-        );
-        return ok();
-      });
-      const restarted = await runCrewNight({ ...h.deps, tirionRunner: resumedTirion });
-      expect(resumedRequests).toHaveLength(1);
-      expect(restarted.exitCode).toBe(0);
-      expect(restarted.checkpoint.step).toBe("done");
-      const events = await readEvents(h.runDir);
-      expect(events.filter((event) => event.outcome === "session_recorded")).toHaveLength(1);
-      expect(events.filter((event) => event.step === "plan")).toHaveLength(1);
-      expect(events.filter((event) => event.step === "ship" && event.outcome === "shipped")).toHaveLength(1);
-      expect(events.find((event) => event.step === "build" && event.outcome === "succeeded")).toMatchObject({
-        sessionId: "sess-1",
-        resumed: true
-      });
-      expect(h.tirionRequests).toHaveLength(1);
     });
-  });
-
-  it("resumes at each recorded step from the checkpoint", async () => {
-    const steps: Checkpoint["step"][] = ["plan", "build", "verify", "gate", "ship", "report", "done"];
-    for (const step of steps) {
-      await withTempDir(async (dir) => {
-        const probeStart = new Date("2025-05-01T22:00:00.000Z");
-        const night = formatNightDate(probeStart);
-        const worktreePath = join(dir, "worktrees", "r6d");
-        const base = checkpointBase(night, probeStart, step);
-        let state: Checkpoint = { ...base };
-        if (step !== "plan") {
-          state = {
-            ...state,
-            task: "TASK",
-            planSource: "template",
-            planCostUsd: 0,
-            branch: "night/r6d",
-            worktreePath,
-            worktreeCreated: true,
-            sessionId: "sess-x",
-            buildLaunched: true,
-            buildStartedAt: probeStart.toISOString(),
-            taskFile: join(dir, "runs", night, "tasks", "R6d-task.md"),
-            resultFile: join(dir, "runs", night, "results", "R6d-attempt-1.json")
-          };
-        }
-        if (["verify", "gate", "ship"].includes(step)) {
-          state = { ...state, buildResult: buildResult() };
-        }
-        if (["gate", "ship"].includes(step)) {
-          state = { ...state, verify: verifyPassed() };
-        }
-        if (step === "report") {
-          state = { ...state, reportLogged: true, reportSummary: "Saved summary." };
-        }
-        if (step === "done") {
-          state = { ...state, reportSummary: "Already done." };
-        }
-        const h = await createHarness(dir, {
-          state,
-          existingPr: step === "ship"
-        });
-        const result = await runCrewNight(h.deps);
-        expect(result.exitCode).toBe(0);
-        expect(result.checkpoint.step).toBe("done");
-        const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
-        if (step === "report") expect(markdown).toContain("Saved summary.");
-        if (step === "done") expect(markdown).toContain("Already done.");
-        if (step === "plan") {
-          expect(h.tirionRequests[0]?.args).toContain("--session-id");
-        }
-        if (step === "build") {
-          expect(h.tirionRequests[0]?.args).toContain("--resume");
-          expect(
-            h.runner.requests.some(
-              (request) =>
-                request.command === "git" &&
-                (request.args ?? []).includes("worktree") &&
-                (request.args ?? []).includes("add") &&
-                (request.args ?? []).some((arg) => arg.includes("r6d"))
-            )
-          ).toBe(false);
-        }
-        if (step === "verify" || step === "gate" || step === "ship") {
-          expect(h.tirionRequests).toHaveLength(0);
-        }
-        if (step === "gate") {
-          expect(h.runner.requests.some((request) => request.command === "gofmt")).toBe(false);
-        }
-        if (step === "ship") {
-          expect(h.runner.requests.some((request) => request.command === "gh" && request.args?.[1] === "create")).toBe(false);
-          const events = await readEvents(h.runDir);
-          expect(events.find((event) => event.step === "ship")).toMatchObject({ outcome: "shipped", existing: true });
-        }
-        if (step === "done") {
-          expect(h.runner.requests).toHaveLength(0);
-          expect(h.tirionRequests).toHaveLength(0);
-        }
-      });
-    }
   });
 
   it("switches to patrol when the nightly spend cap is reached", async () => {
@@ -600,7 +179,7 @@ describe("crew integration", () => {
       const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
       expect(markdown).toContain("| R6d | $6.5000 |");
       expect(markdown).toContain("Total: $6.5500");
-      expect((await readCheckpoint(h.deps.paths.stateFile))?.step).toBe("done");
+      expect(result.checkpoint.step).toBe("done");
       expect(night).toBe(formatNightDate(start));
     });
   });
@@ -626,14 +205,13 @@ describe("crew integration", () => {
   it.each([false, true])("resumes a logged report without double billing (written=%s)", async (written) => {
     await withTempDir(async (dir) => {
       const start = new Date("2025-05-01T22:00:00.000Z");
-      const state = checkpointBase(formatNightDate(start), start, "report");
       const summary = "Quiet night.";
       const events: NightEvent[] = [
         { ts: start.toISOString(), step: "report", item: null, outcome: "agent", summary, costUsd: 0.05 }
       ];
       if (written) events.push({ ts: start.toISOString(), step: "report", item: null, outcome: "written" });
       const h = await createHarness(dir, {
-        state: written ? { ...state, reportLogged: true, reportSummary: summary } : state,
+        untilMinutes: 0,
         writeEvents: events.map((event) => JSON.stringify(event) + "\n").join("")
       });
       const { checkpoint } = await runCrewNight(h.deps);
@@ -708,7 +286,7 @@ describe("crew integration", () => {
           ] }));
         }
       });
-      await expect(runCrewNight(h.deps)).rejects.toThrow("crash after push");
+      await runCrewNight(h.deps);
       await runCrewNight(h.deps);
       expect(h.tirionRequests).toHaveLength(2);
       expect(h.runner.requests.filter(({ args }) => args?.includes("push"))).toHaveLength(2);
@@ -742,48 +320,19 @@ describe("crew integration", () => {
     });
   });
 
-  it("ignores a checkpoint from another night and starts fresh", async () => {
+  it("keeps completed threads closed and starts a new workflow the next night", async () => {
     await withTempDir(async (dir) => {
-      const h = await createHarness(dir, {
-        state: {
-          night: "1999-01-01",
-          step: "done",
-          startedAt: "1999-01-01T00:00:00.000Z",
-          updatedAt: "1999-01-01T00:00:00.000Z",
-          retryCount: 0
-        }
-      });
-      const result = await runCrewNight(h.deps);
-      expect(result.exitCode).toBe(0);
-      expect(result.night).toBe(h.night);
-      expect((await readCheckpoint(h.deps.paths.stateFile))?.night).toBe(h.night);
+      const h = await createHarness(dir);
+      const first = await runCrewNight(h.deps);
+      const repeat = await runCrewNight(h.deps);
+      expect(repeat.workflow).toEqual(first.workflow);
       expect(h.tirionRequests).toHaveLength(1);
+      h.clock.advance(86_400_000);
+      const next = await runCrewNight(h.deps);
+      expect(next.night).not.toBe(first.night);
+      expect(next.workflow.runId).not.toBe(first.workflow.runId);
+      expect(next.workflow.threadId).toBe("night-shift/" + next.night);
     });
-  });
-
-  it("rejects incomplete checkpoints", async () => {
-    const cases: { step: Checkpoint["step"]; patch?: Partial<Checkpoint>; needle: string }[] = [
-      { step: "plan", needle: "plan has no item" },
-      { step: "build", needle: "build has no item" },
-      { step: "verify", needle: "verify is incomplete" },
-      { step: "gate", needle: "gate is incomplete" },
-      { step: "ship", needle: "ship is incomplete" }
-    ];
-    for (const scenario of cases) {
-      await withTempDir(async (dir) => {
-        const start = new Date("2025-05-01T22:00:00.000Z");
-        const state: Checkpoint = {
-          night: formatNightDate(start),
-          step: scenario.step,
-          startedAt: start.toISOString(),
-          updatedAt: start.toISOString(),
-          retryCount: 0
-        };
-        const h = await createHarness(dir, { state });
-        await expect(runCrewNight(h.deps)).rejects.toThrow(scenario.needle);
-        await expect(readFile(h.deps.paths.pidFile, "utf8")).rejects.toThrow();
-      });
-    }
   });
 
   it("keeps per-item cost from the plan and every build attempt across a gate retry", async () => {
@@ -1475,7 +1024,7 @@ describe("crew integration", () => {
       productRepo: "/p",
       worktreeRoot: "/w",
       runsDir: "/r/runs",
-      stateFile: "/r/state/night.json",
+      stateDir: "/r/state",
       pidFile: "/r/state/crew.pid"
     });
     const redactor = createCrewRedactor({ DEEPSEEK_API_KEY: "plainsecretvalue" });
@@ -1680,6 +1229,102 @@ describe("branch catch-up", () => {
       expect(await manual(h)).toBe(mode === "current" ? 0 : 1);
       expect(pushes(h)).toEqual([]);
       expect(h.tirionRequests).toHaveLength(0);
+    });
+  });
+});
+
+describe("workflow boundaries", () => {
+  it("checks overlapping hot paths before starting a build alongside a day reservation", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        items: [r6dItem, r7aItem],
+        configOverrides: {
+          hotPaths: ["internal/store/store.go"],
+          itemPaths: { R6d: ["internal/store/store.go"], R7a: ["internal/store/store.go"] }
+        }
+      });
+      await reserveMigration(h.deps, "R7a");
+      await runCrewNight(h.deps);
+      expect(h.tirionRequests).toEqual([]);
+      expect(await readEvents(h.runDir)).toContainEqual(expect.objectContaining({ item: "R6d", outcome: "overlap" }));
+    });
+  });
+
+  it("loads the local specs and runs the planner with a redacted task in the SQLite journal", async () => {
+    await withTempDir(async (dir) => {
+      const secret = "very-private-key-for-tests";
+      const h = await createHarness(dir, {
+        envOverrides: { DEEPSEEK_API_KEY: secret },
+        planAgentRunner: async () => ({ content: "Test " + secret, costUsd: 0.1 })
+      });
+      const specs = join(dir, ".ref", "product");
+      await mkdir(specs, { recursive: true });
+      await writeFile(join(specs, "registry-build-pack.md"), "## 5. Build backlog\n\n**R6d · Amend** | 35 min | Depends on R6c\n");
+      await writeFile(join(specs, "roadmap-v1.2.md"), "");
+      delete h.deps.loadBacklogImpl;
+      await runCrewNight(h.deps);
+      const db = await readFile(join(dir, "state", "omega.sqlite"));
+      expect(db.includes(secret)).toBe(false);
+      expect(db.includes("[REDACTED]")).toBe(true);
+      expect(await readFile(join(h.runDir, "tasks", "R6d-task.md"), "utf8")).toContain("Test [REDACTED]");
+    });
+  });
+
+  it("honours the item failure limit across nights even without a blocked event", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        writeEvents: JSON.stringify({ step: "gate", item: "R6d", outcome: "failed", reason: "failed checks" }) + "\n",
+        configOverrides: { maxItemFailures: 1 }
+      });
+      await runCrewNight(h.deps);
+      expect(h.tirionRequests).toHaveLength(0);
+      expect(await readEvents(h.runDir)).toContainEqual(expect.objectContaining({ item: "R6d", outcome: "blocked" }));
+    });
+  });
+
+  it.each(["status", "add", "commit", "push", "no_changes"])("records a post-ship %s problem and respects the cap", async (failure) => {
+    await withTempDir(async (dir) => {
+      let fixing = false;
+      const h = await createHarness(dir, {
+        configOverrides: { budgets: { nightlyUsd: 2, planRunUsd: 0.25, reportRunUsd: 0.25 } },
+        extraRunner({ command, args = [] }) {
+          if (command === "gh" && args[1] === "view") fixing = true;
+          if (!fixing || command !== "git") return;
+          if (failure === "no_changes" && args.includes("status")) return ok("");
+          if (args.includes(failure)) return fail("rejected");
+        }
+      });
+      h.deps.sonar.qualityGate = async () => "ERROR";
+      await runCrewNight(h.deps);
+      const events = await readEvents(h.runDir);
+      expect(events.filter((event) => event.outcome === "fix_round")).toMatchObject([{
+        result: failure === "no_changes" ? "no_changes" : "push_failed",
+        trigger: "sonar_gate", pushed: false, costUsd: 1
+      }]);
+      expect(h.tirionRequests).toHaveLength(2);
+      expect(events.find((event) => event.outcome === "spend_cap")?.spendUsd).toBe(2.1);
+    });
+  });
+
+  it("records a report write failure and never replays that terminal step", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, { untilMinutes: 0 });
+      await mkdir(join(h.runDir, "report.md"), { recursive: true });
+      const result = await runCrewNight(h.deps);
+      expect(result.exitCode).toBe(1);
+      expect(await runCrewNight(h.deps)).toEqual(result);
+      expect((await readEvents(h.runDir)).filter((e) => e.step === "report").map((e) => e.outcome))
+        .toEqual(["agent", "deferred"]);
+    });
+  });
+
+  it("defers a patrol failure, rests and still writes a report", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, { items: [] });
+      h.deps.sonar.openIssues = async () => { throw new Error("offline"); };
+      expect((await runCrewNight(h.deps)).exitCode).toBe(0);
+      expect(await readFile(join(h.runDir, "report.md"), "utf8")).toContain("patrol deferred");
+      expect(h.sleeper.sleeps).toEqual([600_000]);
     });
   });
 });

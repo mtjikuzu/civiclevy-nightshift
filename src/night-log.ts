@@ -20,11 +20,24 @@ export class NightLog {
   constructor(
     readonly filePath: string,
     private readonly redactor: Redactor,
-    private readonly clock: Clock
+    private readonly clock: Clock,
+    private readonly sequence?: number
   ) {}
+
+  /** Repeatable workflow tools share an audit slot if interrupted between append and journal commit. */
+  forStep(sequence: number): NightLog {
+    return new NightLog(this.filePath, this.redactor, this.clock, sequence);
+  }
 
   async append(entry: NightLogEntry): Promise<NightEvent> {
     const { step, item, outcome, ...rest } = entry;
+    const text = await this.readText();
+    if (this.sequence !== undefined) {
+      const saved = parseEventsJsonl(text).find((event) => event.sequence === this.sequence &&
+        event.step === step && event.item === item && event.outcome === outcome);
+      if (saved) return saved;
+      rest.sequence = this.sequence;
+    }
     const raw: NightEvent = {
       ts: formatCatIso(this.clock.now()),
       step,
@@ -34,17 +47,23 @@ export class NightLog {
     };
     const event = this.redactor.redactValue(raw);
     await mkdir(dirname(this.filePath), { recursive: true });
-    await appendFile(this.filePath, `${JSON.stringify(event)}\n`, "utf8");
+    // A kill can leave a partial line. Keep it separate from the recovery event.
+    const separator = text && !text.endsWith("\n") ? "\n" : "";
+    await appendFile(this.filePath, `${separator}${JSON.stringify(event)}\n`, "utf8");
     return event;
   }
 
-  async read(): Promise<NightEvent[]> {
+  private async readText(): Promise<string> {
     try {
-      const text = await readFile(this.filePath, "utf8");
-      return parseEventsJsonl(text);
-    } catch {
-      return [];
+      return await readFile(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      throw error;
     }
+  }
+
+  async read(): Promise<NightEvent[]> {
+    return parseEventsJsonl(await this.readText());
   }
 
   async heartbeat(item: string | null, extra: Record<string, unknown> = {}): Promise<NightEvent> {

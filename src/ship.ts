@@ -16,7 +16,6 @@ export interface ShipOptions {
   itemCostKnown: boolean;
   sessionId: string;
   planSource: "agent" | "template";
-  sonar: SonarService;
   redactor: Redactor;
 }
 
@@ -100,7 +99,13 @@ function lookupFailure(result: CommandResult): string {
   return result.exitCode === 0 ? "invalid response" : excerptOf(result);
 }
 
-/** Commits, pushes, opens one PR per branch (idempotent on resume) and records the Sonar gate. */
+/** A separate read so losing a Sonar response can never replay a push. */
+export async function readShipmentGate(ship: ShipResult, sonar: SonarService): Promise<ShipResult> {
+  if (ship.prNumber === null) return ship;
+  return { ...ship, sonarGate: await sonar.qualityGate(ship.prNumber).catch(() => null) };
+}
+
+/** Check for an open pull before touching the branch. A partial push is never safe to repeat. */
 export async function shipItem(options: ShipOptions): Promise<ShipResult> {
   const { runner, item, worktreePath, branch, timeoutMs } = options;
 
@@ -125,14 +130,12 @@ export async function shipItem(options: ShipOptions): Promise<ShipResult> {
     };
   }
   if (existing) {
-    const sonarGate =
-      existing.number !== null ? await options.sonar.qualityGate(existing.number).catch(() => null) : null;
     return {
       shipped: true,
       existing: true,
       prUrl: existing.url,
       prNumber: existing.number,
-      sonarGate,
+      sonarGate: null,
       commitCreated: false
     };
   }
@@ -247,13 +250,12 @@ export async function shipItem(options: ShipOptions): Promise<ShipResult> {
   }
 
   const parsed = parsePrUrl(create.stdout);
-  const sonarGate = parsed.number !== null ? await options.sonar.qualityGate(parsed.number).catch(() => null) : null;
   return {
     shipped: true,
     existing: false,
     prUrl: parsed.url,
     prNumber: parsed.number,
-    sonarGate,
+    sonarGate: null,
     commitCreated
   };
 }

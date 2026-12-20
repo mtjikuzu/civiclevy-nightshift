@@ -4,45 +4,18 @@ import { describe, expect, it } from "vitest";
 import {
   PidLockError,
   acquirePidfile,
-  readCheckpoint,
-  writeCheckpoint,
   writeFileAtomic
 } from "../src/state.js";
-import type { Checkpoint } from "../src/types.js";
 import { withTempDir } from "./helpers.js";
 
-function checkpoint(): Checkpoint {
-  return {
-    night: "2025-05-01",
-    step: "plan",
-    startedAt: "2025-05-01T22:00:00.000Z",
-    updatedAt: "2025-05-01T22:00:00.000Z",
-    retryCount: 0
-  };
-}
-
-describe("checkpoint state", () => {
-  it("writes atomically and reads back a checkpoint with no temp file left behind", async () => {
+describe("atomic state files", () => {
+  it("writes atomically and replaces an existing file without leaving temp files", async () => {
     await withTempDir(async (dir) => {
-      const file = join(dir, "state", "night.json");
-      expect(await readCheckpoint(file)).toBeNull();
-      await writeCheckpoint(file, checkpoint());
-      expect(await readCheckpoint(file)).toEqual(checkpoint());
-      expect(await readdir(dirname(file))).toEqual(["night.json"]);
-    });
-  });
-
-  it("returns null for corrupt or non-object checkpoints", async () => {
-    await withTempDir(async (dir) => {
-      const file = join(dir, "night.json");
-      await writeFile(file, "not json", "utf8");
-      expect(await readCheckpoint(file)).toBeNull();
-      await writeFile(file, "[1,2]", "utf8");
-      expect(await readCheckpoint(file)).toBeNull();
-      await writeFile(file, JSON.stringify({ step: "pick" }), "utf8");
-      expect(await readCheckpoint(file)).toBeNull();
-      await writeFile(file, JSON.stringify({ night: "2025-01-01", step: "bogus" }), "utf8");
-      expect(await readCheckpoint(file)).toBeNull();
+      const file = join(dir, "state", "migrations.json");
+      await writeFileAtomic(file, "old");
+      await writeFileAtomic(file, "new");
+      expect(await readFile(file, "utf8")).toBe("new");
+      expect(await readdir(dirname(file))).toEqual(["migrations.json"]);
     });
   });
 

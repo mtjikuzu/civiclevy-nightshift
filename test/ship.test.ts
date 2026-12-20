@@ -6,7 +6,7 @@ import {
   parseExistingPr,
   parsePrUrl,
   sanitizeCommitSummary,
-  shipItem
+  readShipmentGate, shipItem
 } from "../src/ship.js";
 import type { SonarService } from "../src/sonar.js";
 import type { BacklogItem, BuildResult, VerifyResult } from "../src/types.js";
@@ -110,10 +110,9 @@ async function runShip(overrides: Parameters<typeof shipRunner>[0] = {}, sonar =
     itemCostKnown: true,
     sessionId: "sess-1",
     planSource: "agent",
-    sonar,
     redactor: createRedactor()
   });
-  return { result, runner, sonar };
+  return { result: await readShipmentGate(result, sonar), runner, sonar };
 }
 
 describe("ship helpers", () => {

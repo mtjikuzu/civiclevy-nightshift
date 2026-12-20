@@ -2,21 +2,6 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { NIGHT_STEPS, type Checkpoint, type NightStep } from "./types.js";
-
-export async function readCheckpoint(filePath: string): Promise<Checkpoint | null> {
-  try {
-    const text = await readFile(filePath, "utf8");
-    const parsed = JSON.parse(text) as unknown;
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const checkpoint = parsed as Checkpoint;
-    if (typeof checkpoint.night !== "string" || typeof checkpoint.step !== "string") return null;
-    if (!NIGHT_STEPS.includes(checkpoint.step as NightStep)) return null;
-    return checkpoint;
-  } catch {
-    return null;
-  }
-}
 
 /** Writes text to a temp file beside the target, then renames it into place. */
 export async function writeFileAtomic(filePath: string, text: string): Promise<void> {
@@ -29,10 +14,6 @@ export async function writeFileAtomic(filePath: string, text: string): Promise<v
     await unlink(tempPath).catch(() => undefined);
     throw error;
   }
-}
-
-export async function writeCheckpoint(filePath: string, checkpoint: Checkpoint): Promise<void> {
-  await writeFileAtomic(filePath, `${JSON.stringify(checkpoint, null, 2)}\n`);
 }
 
 /** Serialize short read/modify/write operations across CLI processes. Never steal a live lock. */
