@@ -1,16 +1,10 @@
-export const NIGHT_STEPS = [
-  "pick",
-  "plan",
-  "build",
-  "verify",
-  "gate",
-  "ship",
-  "patrol",
-  "report",
-  "done"
-] as const;
+import type { CatchUpJob } from "./catch-up.js";
+import type { ShipResult } from "./ship.js";
+import type { NightLogEntry } from "./night-log.js";
+import type { PrGateState } from "./post-ship.js";
 
-export type NightStep = (typeof NIGHT_STEPS)[number];
+export type NightStep = "sync" | "catch-up" | "pick" | "plan" | "prepare" | "build" | "verify" | "gate"
+  | "ship" | "receipt" | "poll" | "fix" | "patrol" | "rest" | "sonar" | "summary" | "report" | "done";
 
 export interface BacklogItem {
   id: string;
@@ -109,19 +103,23 @@ export interface Checkpoint {
   night: string;
   step: NightStep;
   startedAt: string;
-  updatedAt: string;
+  sequence: number;
+  siblings?: { available: boolean; inFlight: string[]; merged: string[]; jobs: CatchUpJob[]; observed?: number[] };
+  shipment?: { ship: ShipResult; durationMs: number; itemCostUsd: number; itemCostKnown: boolean };
+  prNumber?: number;
+  pollStarted?: number;
+  gateState?: PrGateState;
+  fixRound?: number;
+  pendingFix?: NightLogEntry;
+  reportFailed?: boolean;
   retryCount: number;
   item?: BacklogItem;
   task?: string;
   migration?: string;
   planSource?: "agent" | "template";
-  planCostUsd?: number;
   worktreePath?: string;
-  worktreeCreated?: boolean;
   branch?: string;
   sessionId?: string;
-  buildLaunched?: boolean;
-  buildStartedAt?: string;
   taskFile?: string;
   retryPromptFile?: string;
   resultFile?: string;

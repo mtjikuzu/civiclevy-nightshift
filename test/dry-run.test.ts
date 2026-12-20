@@ -14,7 +14,7 @@ const config: CrewConfig = {
   budgets: { nightlyUsd: 6, planRunUsd: 0.25, reportRunUsd: 0.25 },
   timeouts: { tirionSeconds: 2700, commandSeconds: 1800 },
   patrolIntervalMinutes: 10,
-  defaultHours: 8,
+  defaultHours: 0.01,
   maxItemFailures: 2,
   tirionMaxModelRequests: 250
 };
@@ -90,4 +90,22 @@ describe("dry run", () => {
       })
     ).rejects.toThrow("No pickable backlog item");
   });
+});
+
+it("simulates an offline night when a clean checkout has no product specs", async () => {
+  const printed: string[] = [];
+  const result = await runDryRun({
+    config, productRepo: "/missing/product", fallbackDir: "/missing/specs", print: (line) => printed.push(line)
+  });
+  expect(result.workflow.threadId).toMatch(/^night-shift\/\d{4}-\d{2}-\d{2}$/);
+  expect(result.workflow.checkpoints).toBe(2);
+  expect(printed.join("\n")).toContain("1 simulated shipment");
+  expect(printed.join("\n")).toContain("$0.0000 spent");
+});
+
+it("surfaces a broken injected spec reader", async () => {
+  await expect(runDryRun({
+    config, productRepo: "/missing/product", fallbackDir: "/missing/specs",
+    readFileImpl: async () => { throw new Error("cannot read"); }
+  })).rejects.toThrow("cannot read");
 });

@@ -388,7 +388,7 @@ export function buildReportData(events: readonly NightEvent[], night: string): R
   const catchUps = events.filter((event) => event.step === "catch-up" || event.step === "catch-up-fix");
   const merged = new Set(events.filter((event) => event.step === "siblings").flatMap((event) => event.merged));
   const needsYou = [
-    ...events.filter((event) => event.step === "ship" && event.outcome === "deferred").map(describeProblem),
+    ...events.filter((event) => event.outcome === "deferred").map(describeProblem),
     ...catchUps.filter((event) => event.outcome === "failed").map(describeProblem),
     ...shippedNeedsYou(shipped.filter((entry) => !merged.has(entry.prNumber))),
     ...postShipNeedsYou(finalGates),

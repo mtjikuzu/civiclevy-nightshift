@@ -47,6 +47,7 @@ async function main(): Promise<void> {
 
   if (options.dryRun) {
     await runDryRun({
+      hours: options.hours,
       config,
       productRepo: config.productRepo,
       fallbackDir: join(repoRoot, ".ref", "product")

@@ -44,6 +44,19 @@ describe("night log", () => {
       );
       const log = new NightLog(file, createRedactor(), new FakeClock(new Date()));
       expect(await log.read()).toHaveLength(1);
+      const review = await log.append({ step: "build", item: "R6d", outcome: "deferred" });
+      expect((await log.read()).at(-1)).toEqual(review);
     });
+  });
+});
+
+it("deduplicates replayed audit entries without masking later cycles", async () => {
+  await withTempDir(async (dir) => {
+    const log = new NightLog(join(dir, "events.jsonl"), createRedactor(), new FakeClock(new Date()));
+    const event = { step: "plan", item: "R6d", outcome: "agent", costUsd: 0.1 };
+    const first = await log.forStep(10).append(event);
+    expect(await log.forStep(10).append(event)).toEqual(first);
+    await log.forStep(11).append(event);
+    expect(await log.read()).toHaveLength(2);
   });
 });
