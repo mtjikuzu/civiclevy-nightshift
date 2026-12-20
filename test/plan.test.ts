@@ -15,6 +15,9 @@ import { readFixture, scriptedBudgetModel, withTempDir } from "./helpers.js";
 const config: CrewConfig = {
   productRepo: "/home/night/work/civiclevy",
   worktreeRoot: "/home/night/night/worktrees",
+  sharedInfrastructure: [],
+  hotPaths: [],
+  itemPaths: {},
   completedItems: [],
   models: { plan: "deepseek-v4-flash", report: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" },
   budgets: { nightlyUsd: 6, planRunUsd: 0.25, reportRunUsd: 0.25 },

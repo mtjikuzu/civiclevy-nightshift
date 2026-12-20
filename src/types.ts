@@ -27,6 +27,9 @@ export interface CrewConfig {
   productRepo: string;
   worktreeRoot: string;
   completedItems: string[];
+  sharedInfrastructure: string[];
+  hotPaths: string[];
+  itemPaths: Record<string, string[]>;
   models: {
     plan: string;
     report: string;
@@ -110,6 +113,7 @@ export interface Checkpoint {
   retryCount: number;
   item?: BacklogItem;
   task?: string;
+  migration?: string;
   planSource?: "agent" | "template";
   planCostUsd?: number;
   worktreePath?: string;

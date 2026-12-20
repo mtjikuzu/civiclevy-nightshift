@@ -1,6 +1,18 @@
 {
   "productRepo": "/home/night/work/civiclevy",
   "worktreeRoot": "~/night/worktrees",
+  "sharedInfrastructure": [],
+  "hotPaths": [
+    "cmd/civiclevy/main.go",
+    "internal/api/api.go",
+    "internal/server/server.go",
+    "internal/httproute/httproute.go",
+    "internal/registration/handler.go",
+    "internal/store/migrations/",
+    "internal/store/store_test.go",
+    "internal/registration/service.go"
+  ],
+  "itemPaths": {},
   "completedItems": [
     "R1a",
     "R1b",

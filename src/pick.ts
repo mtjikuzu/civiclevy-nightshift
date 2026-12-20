@@ -12,7 +12,8 @@ export interface PickResult {
 }
 
 /**
- * Picks the first backlog item (file order) whose dependencies are all completed
+ * Prioritizes ready infrastructure, preserving file order within each group.
+ * Picks the first backlog item whose dependencies are all completed
  * or shipped by the crew. Completed items, shipped items and items blocked after
  * repeated failure are skipped.
  */
@@ -21,13 +22,22 @@ export function pickItem(input: {
   completed: readonly string[];
   ledger: Ledger;
   maxFailures: number;
+  sharedInfrastructure?: readonly string[];
+  inFlight?: readonly string[];
   failedTonight?: ReadonlyMap<string, string>;
 }): PickResult {
   const completed = new Set(input.completed);
   const skipped: SkippedItem[] = [];
   const newlyBlocked: SkippedItem[] = [];
 
-  for (const item of input.items) {
+  const shared = new Set(input.sharedInfrastructure);
+  const inFlight = new Set(input.inFlight?.map((id) => id.toLowerCase()));
+  for (const id of shared) {
+    if (!completed.has(id) && input.ledger.shipped[id]) inFlight.add(id.toLowerCase());
+  }
+  const barrier = [...shared].some((id) => inFlight.has(id.toLowerCase()));
+  const items = [...input.items].sort((a, b) => Number(shared.has(b.id)) - Number(shared.has(a.id)));
+  for (const item of items) {
     if (completed.has(item.id)) {
       skipped.push({ id: item.id, reason: "completed" });
       continue;
@@ -62,6 +72,14 @@ export function pickItem(input: {
       } else {
         skipped.push({ id: item.id, reason: `waiting on ${missing.join(", ")}` });
       }
+      continue;
+    }
+    if (barrier || (shared.has(item.id) && inFlight.size > 0)) {
+      skipped.push({ id: item.id, reason: "shared infrastructure must land alone" });
+      return { picked: null, skipped, newlyBlocked };
+    }
+    if (inFlight.has(item.id.toLowerCase())) {
+      skipped.push({ id: item.id, reason: "already in flight" });
       continue;
     }
     return { picked: item, skipped, newlyBlocked };
