@@ -623,6 +623,26 @@ describe("crew integration", () => {
     });
   });
 
+  it.each([false, true])("resumes a logged report without double billing (written=%s)", async (written) => {
+    await withTempDir(async (dir) => {
+      const start = new Date("2025-05-01T22:00:00.000Z");
+      const state = checkpointBase(formatNightDate(start), start, "report");
+      const summary = "Quiet night.";
+      const events: NightEvent[] = [
+        { ts: start.toISOString(), step: "report", item: null, outcome: "agent", summary, costUsd: 0.05 }
+      ];
+      if (written) events.push({ ts: start.toISOString(), step: "report", item: null, outcome: "written" });
+      const h = await createHarness(dir, {
+        state: written ? { ...state, reportLogged: true, reportSummary: summary } : state,
+        writeEvents: events.map((event) => JSON.stringify(event) + "\n").join("")
+      });
+      const { checkpoint } = await runCrewNight(h.deps);
+      expect(checkpoint.reportSummary).toBe(summary);
+      if (!written) expect(await readFile(join(h.runDir, "report.md"), "utf8")).toContain(summary);
+      expect((await readEvents(h.runDir)).map((event) => event.outcome)).toEqual(["agent", "written"]);
+    });
+  });
+
   it("writes a report immediately at clock-out with the deterministic summary fallback", async () => {
     await withTempDir(async (dir) => {
       const h = await createHarness(dir, {
@@ -657,6 +677,44 @@ describe("crew integration", () => {
       expect(raw).not.toContain("plainsecretvalue99");
       const events = await readEvents(h.runDir);
       expect(events.find((event) => event.step === "plan")).toMatchObject({ outcome: "template" });
+    });
+  });
+
+  it("defers an unavailable branch lookup without creating a pull or exhausting retries", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        extraRunner: ({ command, args }) =>
+          command === "gh" && args?.includes("--head") && args[1] === "list" ? fail("offline") : undefined
+      });
+      await runCrewNight(h.deps);
+      expect(h.runner.requests.some(({ args }) => args?.[1] === "create")).toBe(false);
+      const events = await readEvents(h.runDir);
+      expect(events.filter((event) => event.step === "ship")).toMatchObject([
+        { outcome: "deferred", reason: "gh pr list failed: offline" }
+      ]);
+      expect(await readFile(join(h.runDir, "report.md"), "utf8")).toContain("gh pr list failed: offline");
+    });
+  });
+
+  it("does not replay a fix after a crash between pushing and recording its result", async () => {
+    await withTempDir(async (dir) => {
+      let views = 0;
+      const h = await createHarness(dir, {
+        extraRunner: ({ command, args }) => {
+          if (command !== "gh" || args?.[1] !== "view") return undefined;
+          if (++views === 2) throw new Error("crash after push");
+          return ok(JSON.stringify({ statusCheckRollup: [
+            { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "FAILURE" }
+          ] }));
+        }
+      });
+      await expect(runCrewNight(h.deps)).rejects.toThrow("crash after push");
+      await runCrewNight(h.deps);
+      expect(h.tirionRequests).toHaveLength(2);
+      expect(h.runner.requests.filter(({ args }) => args?.includes("push"))).toHaveLength(2);
+      const events = await readEvents(h.runDir);
+      expect(events.filter((event) => event.outcome === "shipped" && event.step === "ship")).toHaveLength(1);
+      expect(await readFile(join(h.runDir, "report.md"), "utf8")).toContain("Post-ship checks interrupted");
     });
   });
 

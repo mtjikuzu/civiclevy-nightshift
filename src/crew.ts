@@ -222,6 +222,7 @@ async function logReportSummary(runtime: CrewRuntime, active: Checkpoint): Promi
     step: "report",
     item: null,
     outcome: summary.source,
+    summary: summary.summary,
     costUsd: summary.costUsd,
     durationMs
   };
@@ -262,7 +263,24 @@ async function writeReportForCheckpoint(
 
 async function runReportStep(runtime: CrewRuntime, current: Checkpoint): Promise<Checkpoint> {
   let active = current;
-  if (!active.reportLogged) active = await logReportSummary(runtime, active);
+  const events = await runtime.log.read();
+  if (!active.reportLogged) {
+    const saved = events.find((event) => event.step === "report" &&
+      (event.outcome === "agent" || event.outcome === "template"));
+    if (saved) {
+      active = await runtime.save({
+        ...active, reportLogged: true,
+        reportSummary: typeof saved.summary === "string" ? saved.summary : "",
+        reportSource: saved.outcome === "agent" ? "agent" : "template",
+        reportCostUsd: typeof saved.costUsd === "number" ? saved.costUsd : 0
+      });
+    } else {
+      active = await logReportSummary(runtime, active);
+    }
+  }
+  if (events.some((event) => event.step === "report" && event.outcome === "written")) {
+    return runtime.save({ ...active, step: "done" });
+  }
   return writeReportForCheckpoint(runtime, active);
 }
 
@@ -319,6 +337,8 @@ async function pickStep(runtime: CrewRuntime, current: Checkpoint): Promise<void
     return;
   }
   const ledger = await loadLedger(paths.runsDir);
+  const deferred = events.flatMap((event) =>
+    event.step === "ship" && event.outcome === "deferred" && event.item ? [event.item] : []);
   const failedTonight = new Map<string, string>();
   for (const event of events) {
     if (event.item === null || !isItemFailureEvent(event) || failedTonight.has(event.item)) continue;
@@ -329,7 +349,7 @@ async function pickStep(runtime: CrewRuntime, current: Checkpoint): Promise<void
     items: backlog,
     completed: [...config.completedItems, ...siblings.merged],
     sharedInfrastructure: config.sharedInfrastructure,
-    inFlight: [...siblings.inFlight, ...live.map((row) => row.item)],
+    inFlight: [...siblings.inFlight, ...deferred, ...live.map((row) => row.item)],
     ledger,
     maxFailures: config.maxItemFailures,
     failedTonight
@@ -840,6 +860,10 @@ async function logShipFailed(
 ): Promise<void> {
   await releaseMigration(runtime.deps, item.id);
   const reason = ship.reason ?? "ship failed";
+  if (ship.deferred) {
+    await runtime.log.append({ step: "ship", item: item.id, outcome: "deferred", reason, durationMs });
+    return;
+  }
   await runtime.log.append({ step: "ship", item: item.id, outcome: "failed", reason, durationMs });
   const events = await runtime.log.read();
   if (failureCount(events, item.id) >= runtime.config.maxItemFailures) {
@@ -1016,6 +1040,22 @@ async function shipStep(runtime: CrewRuntime, current: Checkpoint): Promise<void
   const { item, verify, buildResult, sessionId, worktreePath, branch } = current;
   const shipStarted = runtime.clock.now();
   const itemEvents = await runtime.log.read();
+  // The shipment is durable before post-ship fixes start. A fix may already
+  // have changed the remote branch, even if its result never reached the log.
+  const shipped = itemEvents.find((event) => event.step === "ship" && event.outcome === "shipped"
+    && event.item === item.id && event.branch === branch);
+  if (shipped) {
+    const finished = itemEvents.some((event) => event.step === "ship" && event.item === item.id &&
+      event.prNumber === shipped.prNumber && (event.outcome === "final_gate" || event.outcome === "deferred"));
+    if (!finished) {
+      await runtime.log.append({
+        step: "ship", item: item.id, outcome: "deferred", prNumber: shipped.prNumber,
+        reason: "Post-ship checks interrupted. Review the branch and checks before retrying fixes."
+      });
+    }
+    await runtime.save(freshCheckpoint(runtime.night, "pick", current.startedAt));
+    return;
+  }
   const itemCostUsd = itemSpendUsd(itemEvents, item.id);
   const itemCostKnown = !itemEvents.some((event) => event.item === item.id && event.costKnown === false);
   const ship = await shipItem({

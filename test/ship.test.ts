@@ -123,7 +123,7 @@ describe("ship helpers", () => {
       url: "https://x/pull/7"
     });
     expect(parseExistingPr("[]")).toBeNull();
-    expect(parseExistingPr("not json")).toBeNull();
+    expect(parseExistingPr("not json")).toBeUndefined();
     expect(parseExistingPr('[{"number":7}]')).toEqual({ number: 7, url: null });
     expect(parsePrUrl("https://github.com/o/r/pull/12\n")).toEqual({
       url: "https://github.com/o/r/pull/12",
@@ -239,7 +239,17 @@ describe("ship step", () => {
     expect(runner.requests.some((request) => (request.args ?? []).includes("commit"))).toBe(false);
   });
 
-  it("treats a failed gh pr list as no existing PR and handles a PR without a number", async () => {
+  it.each([
+    fail("offline"), ok("not json"), ok("{}"), ok("[null]"), ok("[{}]"),
+    { ...ok("[]"), timedOut: true }, { ...ok("[]"), cancelled: true }
+  ])("stops before any writes if the lookup is inconclusive (%j)", async (list) => {
+    const { result, runner } = await runShip({ list });
+    expect(result).toMatchObject({ shipped: false, deferred: true, commitCreated: false });
+    expect(result.reason).toContain("gh pr list failed");
+    expect(runner.requests).toHaveLength(1);
+  });
+
+  it("handles an existing PR without a number", async () => {
     const { result, sonar } = await runShip({
       list: ok('[{"url":"https://x/pull/1"}]')
     });
