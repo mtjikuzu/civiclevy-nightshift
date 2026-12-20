@@ -48,6 +48,7 @@ export interface ReportData {
   night: string;
   firstProblem: string;
   shipped: ReportShipped[];
+  catchUps: string[];
   fixRounds: ReportFixRound[];
   finalGates: ReportFinalGate[];
   rolledBack: { itemId: string; reason: string }[];
@@ -384,8 +385,11 @@ export function buildReportData(events: readonly NightEvent[], night: string): R
   const requestCaps = collectRequestCaps(events);
   const timePerItem = buildTimePerItem(stats);
   const patrolFindings = collectPatrolFindings(events);
+  const catchUps = events.filter((event) => event.step === "catch-up" || event.step === "catch-up-fix");
+  const merged = new Set(events.filter((event) => event.step === "siblings").flatMap((event) => event.merged));
   const needsYou = [
-    ...shippedNeedsYou(shipped),
+    ...catchUps.filter((event) => event.outcome === "failed").map(describeProblem),
+    ...shippedNeedsYou(shipped.filter((entry) => !merged.has(entry.prNumber))),
     ...postShipNeedsYou(finalGates),
     ...costUnavailable.map((entry) => `Cost unavailable for ${entry.itemId}: ${entry.reason}`),
     ...requestCaps.map((entry) => `Item ${entry.itemId} stopped at the ${entry.count}-request limit`),
@@ -398,6 +402,10 @@ export function buildReportData(events: readonly NightEvent[], night: string): R
     night,
     firstProblem: findFirstProblem(events) ?? "No problems were logged.",
     shipped,
+    catchUps: catchUps.map((event) => {
+      const trigger = stringField(event, "trigger");
+      return describeProblem(event) + (trigger ? ` (${trigger})` : "");
+    }),
     fixRounds,
     finalGates,
     rolledBack,
@@ -471,8 +479,8 @@ function markdownShipped(data: ReportData): string[] {
 }
 
 function markdownPostShip(data: ReportData): string[] {
-  if (data.fixRounds.length === 0 && data.finalGates.length === 0) return [];
-  const lines = ["## Post-ship checks", ""];
+  if (!data.catchUps.length && data.fixRounds.length === 0 && data.finalGates.length === 0) return [];
+  const lines = ["## Post-ship checks", "", ...data.catchUps.map((line) => `- ${line}`)];
   for (const round of data.fixRounds) {
     const cost = round.costUsd === null ? "" : ` — cost: $${round.costUsd.toFixed(4)}`;
     const checks = round.failedChecks !== "" ? ` — failing checks: ${round.failedChecks}` : "";
@@ -621,8 +629,8 @@ function htmlShipped(data: ReportData): string[] {
 }
 
 function htmlPostShip(data: ReportData): string[] {
-  if (data.fixRounds.length === 0 && data.finalGates.length === 0) return [];
-  const items: string[] = [];
+  if (!data.catchUps.length && data.fixRounds.length === 0 && data.finalGates.length === 0) return [];
+  const items = data.catchUps.map((line) => `<li>${escapeHtml(line)}</li>`);
   for (const round of data.fixRounds) {
     const cost = round.costUsd === null ? "" : ` — cost: $${round.costUsd.toFixed(4)}`;
     const checks = round.failedChecks !== "" ? ` — failing checks: ${round.failedChecks}` : "";

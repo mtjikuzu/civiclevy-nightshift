@@ -3,6 +3,7 @@ import { systemClock, systemSleeper } from "./clock.js";
 import { createNodeCommandRunner } from "./command.js";
 import { expandHome, loadConfig } from "./config.js";
 import { createCrewPaths, createCrewRedactor, runCrewNight } from "./crew.js";
+import { runDayCommand } from "./day.js";
 import { runDryRun } from "./dry-run.js";
 import { createOmegaSubagentCommandRunner } from "./omega-subagent.js";
 import { createFetchJson, createSonarService } from "./sonar.js";
@@ -37,7 +38,9 @@ function parseArgs(argv: readonly string[]): CliOptions {
 }
 
 async function main(): Promise<void> {
-  const options = parseArgs(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  const day = args.length > 0 && !args[0].startsWith("-");
+  const options = parseArgs(day ? [] : args);
   const repoRoot = process.cwd();
   const config = await loadConfig(join(repoRoot, "config", "crew.json"));
   const env = process.env;
@@ -57,19 +60,24 @@ async function main(): Promise<void> {
     productRepo: config.productRepo,
     worktreeRoot
   });
+  const deps = {
+    config,
+    paths,
+    clock: systemClock,
+    sleeper: systemSleeper,
+    runner: createNodeCommandRunner(),
+    tirionRunner: createOmegaSubagentCommandRunner(),
+    sonar: createSonarService({ fetchJson: createFetchJson() }),
+    redactor: createCrewRedactor(env),
+    env,
+    pid: process.pid
+  };
+  if (day) {
+    process.exitCode = await runDayCommand(deps, args);
+    return;
+  }
   const result = await runCrewNight(
-    {
-      config,
-      paths,
-      clock: systemClock,
-      sleeper: systemSleeper,
-      runner: createNodeCommandRunner(),
-      tirionRunner: createOmegaSubagentCommandRunner(),
-      sonar: createSonarService({ fetchJson: createFetchJson() }),
-      redactor: createCrewRedactor(env),
-      env,
-      pid: process.pid
-    },
+    deps,
     options.hours !== undefined ? { hours: options.hours } : {}
   );
   process.exitCode = result.exitCode;

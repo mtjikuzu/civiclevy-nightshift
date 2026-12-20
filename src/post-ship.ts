@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { buildItem, writeTaskFile } from "./build.js";
+import type { CrewDependencies } from "./crew.js";
 import type { Clock, Sleeper } from "./clock.js";
 import type { CommandRunner } from "./command.js";
 import type { SonarGateCondition, SonarIssue, SonarService } from "./sonar.js";
@@ -262,4 +266,31 @@ ${conditions}
 ${issues}
 
 Fix the code so the CI checks and the SonarQube quality gate are green. Address coverage, duplication and complexity in the code. Never change the quality gate, SonarQube settings or project configuration, and never mark issues as won't-fix, false positive or resolved without fixing them. Re-run gofmt, go vet, golangci-lint and the tests locally with the test database, then finish with a short summary of what changed. Do not start other work.`;
+}
+
+/** Resume the original ship session when available. Detached catch-ups use a fresh session. */
+export async function runFixRound(deps: CrewDependencies, options: {
+  worktreePath: string;
+  runDir: string;
+  name: string;
+  prompt: string;
+  sessionId?: string;
+}) {
+  const promptFile = join(options.runDir, "tasks", options.name + ".md");
+  await writeTaskFile(promptFile, options.prompt);
+  return buildItem({
+    runner: deps.tirionRunner,
+    worktreePath: options.worktreePath,
+    sessionId: options.sessionId ?? deps.newSessionId?.() ?? randomUUID(),
+    resume: options.sessionId !== undefined,
+    timeoutSeconds: deps.config.timeouts.tirionSeconds,
+    maxModelRequests: deps.config.tirionMaxModelRequests,
+    resultFile: join(options.runDir, "results", options.name + ".json"),
+    taskFile: promptFile,
+    promptFile,
+    env: deps.env,
+    clock: deps.clock,
+    startedAt: deps.clock.now(),
+    redactor: deps.redactor
+  });
 }

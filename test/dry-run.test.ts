@@ -6,6 +6,9 @@ import { readFixture } from "./helpers.js";
 const config: CrewConfig = {
   productRepo: "/product/repo",
   worktreeRoot: "~/night/worktrees",
+  sharedInfrastructure: [],
+  hotPaths: [],
+  itemPaths: {},
   completedItems: ["R5a", "R5b", "R6a", "R6b", "R6c", "R4b"],
   models: { plan: "deepseek-v4-flash", report: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" },
   budgets: { nightlyUsd: 6, planRunUsd: 0.25, reportRunUsd: 0.25 },

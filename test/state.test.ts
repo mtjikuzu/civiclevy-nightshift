@@ -58,6 +58,16 @@ describe("checkpoint state", () => {
 });
 
 describe("pidfile", () => {
+  it("allows only one simultaneous crew or day catch-up to claim the pidfile", async () => {
+    await withTempDir(async (dir) => {
+      const pidFile = join(dir, "state", "crew.pid");
+      const attempts = await Promise.allSettled([1, 2].map((pid) =>
+        acquirePidfile({ pidFile, pid, isAlive: () => true })));
+      expect(attempts.filter((entry) => entry.status === "fulfilled")).toHaveLength(1);
+      expect(attempts.find((entry) => entry.status === "rejected")?.reason).toBeInstanceOf(PidLockError);
+    });
+  });
+
   it("acquires, refuses a concurrent live crew, and releases", async () => {
     await withTempDir(async (dir) => {
       const pidFile = join(dir, "state", "crew.pid");

@@ -8,6 +8,7 @@ export interface WorktreeOptions {
   itemId: string;
   branch: string;
   ledgerBranches: readonly string[];
+  standalone?: boolean;
   timeoutMs: number;
 }
 
@@ -65,7 +66,7 @@ export async function createFreshWorktree(options: WorktreeOptions): Promise<Wor
     args: ["-C", repoPath, "branch", "-r", "--no-merged", base],
     timeoutMs
   });
-  const remoteBranches = parseCrewBranches(unmerged.exitCode === 0 ? unmerged.stdout : "");
+  const remoteBranches = parseCrewBranches(!options.standalone && unmerged.exitCode === 0 ? unmerged.stdout : "");
   const branchesToMerge = orderCrewBranches(
     remoteBranches.filter((candidate) => candidate !== branch),
     options.ledgerBranches
@@ -88,7 +89,7 @@ export async function createFreshWorktree(options: WorktreeOptions): Promise<Wor
   for (const candidate of branchesToMerge) {
     const merge = await runner.run({
       command: "git",
-      args: ["-C", path, "merge", "--no-edit", candidate],
+      args: ["-C", path, "merge", "--no-edit", `origin/${candidate}`],
       timeoutMs
     });
     if (merge.exitCode !== 0) {

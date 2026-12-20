@@ -37,6 +37,14 @@ npm start -- --dry-run --hours 0.01
 
 Configuration lives in committed `config/crew.json`: product repo path, worktree root (`~/night/worktrees`), completed item ids (seeded with R1a to R6c), DeepSeek models, nightly/per-run budgets (default $6 per night), timeouts, patrol interval and max item failures.
 
+## Parallel day builds
+
+Run these commands from the same Night Shift checkout as the night crew so both use the same `state/migrations.json` and budget log. Use `night/<lowercase-item-id>` or `crew/<lowercase-item-id>` for product branches targeting `main`.
+
+1. Run `npm start -- overlap E12c E12d E12e` before dispatch. Run items with the same batch number in parallel and wait for each batch to merge before starting the next. In `config/crew.json`, list shared item IDs in `sharedInfrastructure` to build and land them alone first. Set `itemPaths` to expected file lists such as `{"E12c":["internal/registration/service.go"]}`. The planner checks `hotPaths` against those lists and backlog text, respects dependencies among candidates and isolates unknown scope.
+2. At each start run `npm start -- reserve-migration E12c`. Put the printed five-digit prefix in the Tirion prompt and require exactly that prefix if a migration is needed. Repeating the command returns the same live reservation. On failure or rollback run `npm start -- release-migration E12c`.
+3. After a sibling merges or closes run `npm start -- catch-up`. It releases finished reservations, merges `origin/main` into open crew branches in detached worktrees, verifies and pushes normally. A conflict or broken check allows one budgeted Tirion fix per branch head and main revision. Inspect `runs/<date>/report.md` for results. The night crew checks automatically at pick and during patrol. Manual catch-up uses the crew pidfile, so run it outside an active night.
+
 ## Outputs
 
 - Night log: `runs/<night-date>/events.jsonl`

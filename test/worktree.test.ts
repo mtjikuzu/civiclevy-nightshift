@@ -54,9 +54,9 @@ describe("worktree management", () => {
       mergedBranches: ["night/r7a", "night/r6c"]
     });
     expect(requests).toContain("-C /repo fetch origin");
-    expect(requests).toContain(`-C /worktrees/r6d merge --no-edit night/r7a`);
-    expect(requests).toContain(`-C /worktrees/r6d merge --no-edit night/r6c`);
-    expect(requests.some((line) => line.includes("merge --no-edit night/r6d"))).toBe(false);
+    expect(requests).toContain(`-C /worktrees/r6d merge --no-edit origin/night/r7a`);
+    expect(requests).toContain(`-C /worktrees/r6d merge --no-edit origin/night/r6c`);
+    expect(requests.some((line) => line.includes("merge --no-edit origin/night/r6d"))).toBe(false);
   });
 
   it("detects worktree changes from status, commits ahead or a diff fallback", async () => {

@@ -37,6 +37,7 @@ export async function runDryRun(options: DryRunOptions): Promise<DryRunResult> {
   const result = pickItem({
     items,
     completed: options.config.completedItems,
+    sharedInfrastructure: options.config.sharedInfrastructure,
     ledger: options.ledger ?? emptyLedger(),
     maxFailures: options.config.maxItemFailures
   });

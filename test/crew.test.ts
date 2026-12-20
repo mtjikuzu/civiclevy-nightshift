@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import type { CommandRequest, CommandResult, CommandRunner } from "../src/command.js";
 import { formatNightDate } from "../src/clock.js";
 import { createCrewPaths, createCrewRedactor, runCrewNight, type CrewDependencies } from "../src/crew.js";
+import { runDayCommand } from "../src/day.js";
+import { reservations } from "../src/migration.js";
 import type { PlanDependencies } from "../src/plan.js";
 import type { ReportAgentRunner } from "../src/report.js";
 import type { SonarService } from "../src/sonar.js";
@@ -93,6 +95,9 @@ async function createHarness(dir: string, options: HarnessOptions = {}): Promise
   const config: CrewConfig = {
     productRepo: "/product/repo",
     worktreeRoot,
+    sharedInfrastructure: [],
+    hotPaths: [],
+    itemPaths: {},
     completedItems: ["R6c"],
     models: { plan: "deepseek-v4-flash", report: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" },
     budgets: { nightlyUsd: 6, planRunUsd: 0.25, reportRunUsd: 0.25 },
@@ -364,7 +369,7 @@ describe("crew integration", () => {
       expect(tirion?.env).not.toHaveProperty("UNLISTED_SECRET");
 
       const taskFile = join(h.runDir, "tasks", "R6d-task.md");
-      expect(await readFile(taskFile, "utf8")).toBe("MODEL TASK FOR R6d");
+      expect(await readFile(taskFile, "utf8")).toMatch(/MODEL TASK FOR R6d[\s\S]*use exactly 00002/);
 
       // Report numbers match the saved log (plan 0.1 + build 1 + report 0.05 = 1.15).
       const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
@@ -400,6 +405,8 @@ describe("crew integration", () => {
       const result = await runCrewNight(h.deps);
       expect(result.exitCode).toBe(0);
       expect(h.tirionRequests).toHaveLength(4);
+      expect(await reservations(h.deps)).toEqual([]);
+      expect(await readFile(join(h.runDir, "tasks", "R6d-retry-1.md"), "utf8")).toContain("use exactly 00002");
       const first = h.tirionRequests[0];
       const retry = h.tirionRequests[1];
       const secondAttempt = h.tirionRequests[2];
@@ -424,7 +431,8 @@ describe("crew integration", () => {
 
       // nothing was pushed
       expect(h.runner.requests.some((request) => (request.args ?? []).includes("push"))).toBe(false);
-      expect(h.runner.requests.some((request) => request.command === "gh")).toBe(false);
+      const forgeCalls = h.runner.requests.filter((request) => request.command === "gh");
+      expect(forgeCalls.every((request) => request.args?.includes("all") && request.args.includes("list"))).toBe(true);
 
       const markdown = await readFile(join(h.runDir, "report.md"), "utf8");
       expect(markdown).toContain("## Items rolled back");
@@ -658,6 +666,7 @@ describe("crew integration", () => {
       const result = await runCrewNight(h.deps);
       expect(result.exitCode).toBe(0);
       const events = await readEvents(h.runDir);
+      expect(await reservations(h.deps)).toEqual([]);
       expect(events.filter((event) => event.step === "ship" && event.outcome === "failed")).toHaveLength(2);
       expect(events.filter((event) => event.outcome === "blocked")).toHaveLength(1);
       expect(events.some((event) => event.step === "ship" && event.outcome === "shipped")).toBe(false);
@@ -1388,6 +1397,7 @@ describe("crew integration", () => {
       const result = await runCrewNight(h.deps);
       expect(result.exitCode).toBe(0);
       const events = await readEvents(h.runDir);
+      expect(await reservations(h.deps)).toEqual([]);
       expect(events.filter((event) => event.step === "build" && event.outcome === "failed")).toHaveLength(2);
       expect(events.filter((event) => event.outcome === "blocked")).toHaveLength(1);
       expect(events.some((event) => event.step === "verify")).toBe(false);
@@ -1414,5 +1424,204 @@ describe("crew integration", () => {
     expect(redactor.redactString("secret plainsecretvalue")).toBe("secret [REDACTED]");
     const openference = createCrewRedactor({ OPENFERENCE_API_KEY: "openferencevalue" });
     expect(openference.redactString("key openferencevalue")).toBe("key [REDACTED]");
+  });
+});
+
+describe("shared infrastructure and day commands", () => {
+  it("ships infrastructure first and waits for a merge before picking a feature", async () => {
+    await withTempDir(async (dir) => {
+      let polls = 0;
+      const h = await createHarness(dir, {
+        items: [r6dItem, r7aItem],
+        configOverrides: { sharedInfrastructure: ["R7a"] },
+        untilMinutes: 15,
+        extraRunner: ({ command, args }) => {
+          if (args?.includes("--no-merged")) return ok("origin/night/unrelated");
+          if (command !== "gh" || !args?.includes("all")) return;
+          polls++;
+          if (polls < 3) return ok("[]");
+          return ok(JSON.stringify([{ number: 42, state: "MERGED", headRefName: "night/r7a",
+            closedAt: "2025-05-01T22:07:00Z" }]));
+        }
+      });
+      await runCrewNight(h.deps);
+      const events = await readEvents(h.runDir);
+      const picks = events.filter((e) => e.outcome === "picked");
+      expect(picks.map((e) => e.item)).toEqual(["R7a", "R6d"]);
+      const worktrees = events.filter((event) => event.outcome === "worktree_created");
+      expect(worktrees.map((e) => e.mergedBranches)).toEqual([[], ["night/unrelated"]]);
+      expect(events.findIndex((e) => e.step === "patrol")).toBeLessThan(events.indexOf(picks[1]));
+      expect((await reservations(h.deps)).map((r) => r.item)).toEqual(["R6d"]);
+    });
+  });
+
+  it("defers standalone builds when branch discovery fails", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, {
+        configOverrides: { sharedInfrastructure: ["R6d"] },
+        extraRunner: ({ command }) => command === "gh" ? fail("offline") : undefined
+      });
+      await runCrewNight(h.deps);
+      expect(h.tirionRequests).toHaveLength(0);
+      expect(await readFile(join(h.runDir, "report.md"), "utf8")).toContain("offline");
+    });
+  });
+
+  it("reserves, releases and prints conservative day batches without launching the crew", async () => {
+    await withTempDir(async (dir) => {
+      const h = await createHarness(dir, { configOverrides: { sharedInfrastructure: ["Store"] } });
+      const output: string[] = [];
+      const command = (...args: string[]) => runDayCommand(h.deps, args, (line: string) => output.push(line));
+      await command("reserve-migration", "Store");
+      await command("release-migration", "Store");
+      await command("overlap", "R6d", "Store");
+      expect(output).toEqual(["00002", "Batch 1  Store  shared infrastructure must merge first",
+        "Batch 2  R6d  unknown paths, run alone"]);
+      expect(await reservations(h.deps)).toEqual([]);
+      await expect(command("reserve-migration")).rejects.toThrow("Expected");
+      expect(h.tirionRequests).toHaveLength(0);
+    });
+  });
+});
+
+describe("branch catch-up", () => {
+  const open = {
+    headRefName: "crew/r6d", number: 12, state: "OPEN", headRefOid: "feature", isCrossRepository: false,
+    createdAt: "2025-05-01T20:00:00Z", closedAt: null
+  };
+  const merged = {
+    ...open, number: 13, state: "MERGED", headRefName: "night/r7a", closedAt: "2025-05-01T22:00:02Z"
+  };
+
+  async function setup(dir: string, options: HarnessOptions = {}) {
+    return createHarness(dir, {
+      ...options,
+      extraRunner(request) {
+        const extra = options.extraRunner?.(request);
+        if (extra) return extra;
+        const { command, args = [] } = request;
+        if (command === "gh" && args.includes("all")) {
+          return ok(JSON.stringify([open, merged, { ...open, headRefName: "fix/unrelated" },
+            { ...open, headRefName: "night/fork", isCrossRepository: true }]));
+        }
+        if (command === "gh" && args.includes("state,headRefOid")) return ok(JSON.stringify(open));
+        if (command !== "git") return;
+        if (args.includes("rev-parse")) return ok("main");
+        if (args.includes("merge-base")) return args.at(-1) === "HEAD" ? ok() : fail();
+        if (args.includes("remove")) return ok();
+      }
+    });
+  }
+
+  function pushes(h: Harness) {
+    return h.runner.requests.filter((r) => r.args?.includes("push")).map((r) => r.args?.slice(2));
+  }
+
+  const manual = (h: Harness) => runDayCommand(h.deps, ["catch-up"], () => {});
+
+  it("detects a sibling merge once across patrols and pushes only verified same-repo crew heads", async () => {
+    await withTempDir(async (dir) => {
+      const h = await setup(dir, { untilMinutes: 22 });
+      await runCrewNight(h.deps);
+      expect(pushes(h)).toEqual([["push", "origin", "HEAD:refs/heads/crew/r6d"]]);
+      expect(h.tirionRequests).toHaveLength(0);
+      const calls = h.runner.requests.map((r) => [r.command, ...r.args ?? []].join(" "));
+      expect(calls.some((line) => line.includes("rebase"))).toBe(false);
+      const index = (text: string) => calls.findIndex((line) => line.includes(text));
+      expect(index("merge --no-edit origin/main")).toBeGreaterThan(index("worktree add --detach"));
+      expect(index("golangci-lint run")).toBeLessThan(index("push origin"));
+      expect(await readFile(join(h.runDir, "report.md"), "utf8")).toContain("catch-up R6d pushed (clean)");
+    });
+  });
+
+  it("continues with the next open branch when the first push fails", async () => {
+    await withTempDir(async (dir) => {
+      const second = { ...open, number: 14, headRefName: "night/e2", headRefOid: "other" };
+      const h = await setup(dir, {
+        extraRunner: ({ args }) => {
+          if (args?.includes("all")) return ok(JSON.stringify([open, merged, second]));
+          if (args?.includes("14")) return ok(JSON.stringify(second));
+          if (args?.includes("HEAD:refs/heads/crew/r6d")) return fail("push rejected");
+        }
+      });
+      expect(await manual(h)).toBe(1);
+      expect(pushes(h).map((args) => args?.at(-1))).toEqual(["HEAD:refs/heads/crew/r6d", "HEAD:refs/heads/night/e2"]);
+      expect(h.tirionRequests).toHaveLength(0);
+      const outcomes = (await readEvents(h.runDir)).filter((event) => event.step === "catch-up");
+      expect(outcomes.map((event) => event.outcome)).toEqual(["failed", "pushed"]);
+    });
+  });
+
+  it("fixes a merge conflict once, verifies the resolution and includes the spend in both reports", async () => {
+    await withTempDir(async (dir) => {
+      const h = await setup(dir, {
+        extraRunner: ({ args }) => {
+          if (args?.includes("merge")) return fail("conflict");
+          if (args?.includes("--diff-filter=U")) return ok("internal/api/api.go");
+        }
+      });
+      expect(await manual(h)).toBe(0);
+      expect(h.tirionRequests).toHaveLength(1);
+      const args = h.tirionRequests[0].args!;
+      expect(args).toContain("--max-model-requests");
+      expect(await readFile(args.at(-1)!.slice(1), "utf8")).toContain("merge conflict: internal/api/api.go");
+      expect(pushes(h)).toHaveLength(1);
+      const fixes = (await readEvents(h.runDir)).filter((event) => event.step === "catch-up-fix");
+      expect(fixes).toMatchObject([{ outcome: "started" }, { outcome: "succeeded", costUsd: 1 }]);
+      for (const ext of ["html", "md"]) {
+        const report = await readFile(join(h.runDir, "report." + ext), "utf8");
+        expect(report).toContain("catch-up R6d pushed (merge conflict)");
+        expect(report).toContain("$1.0000");
+      }
+    });
+  });
+
+  it("runs one fix and verifies again for a broken local check", async () => {
+    await withTempDir(async (dir) => {
+      const h = await setup(dir, { gofmtFailCount: 1 });
+      expect(await manual(h)).toBe(0);
+      expect(h.runner.requests.filter((r) => r.command === "gofmt")).toHaveLength(2);
+      expect(h.tirionRequests).toHaveLength(1);
+      expect(pushes(h)).toHaveLength(1);
+    });
+  });
+
+  it("leaves a still-red branch unpushed, avoiding a repeat charge on the same revisions", async () => {
+    await withTempDir(async (dir) => {
+      const h = await setup(dir, { gofmtFail: true });
+      expect(await manual(h)).toBe(1);
+      h.clock.advance(24 * 60 * 60_000);
+      expect(await manual(h)).toBe(1);
+      expect(h.tirionRequests).toHaveLength(1);
+      expect(pushes(h)).toEqual([]);
+      expect(await readFile(join(h.runDir, "report.md"), "utf8")).toContain("catch-up R6d failed");
+    });
+  });
+
+  it("does not start a paid fix at the cap", async () => {
+    await withTempDir(async (dir) => {
+      const h = await setup(dir, {
+        gofmtFail: true,
+        writeEvents: JSON.stringify({ step: "build", item: "Other", outcome: "succeeded", costUsd: 6 }) + "\n"
+      });
+      expect(await manual(h)).toBe(1);
+      expect(h.tirionRequests).toHaveLength(0);
+      expect(pushes(h)).toEqual([]);
+      expect(await readFile(join(h.runDir, "report.html"), "utf8")).toContain("spend cap reached");
+    });
+  });
+
+  it.each(["git error", "changed", "current", "forge error"])("handles %s without a fix or push", async (mode) => {
+    await withTempDir(async (dir) => {
+      const h = await setup(dir, { extraRunner: ({ args }) => {
+        if (mode === "git error" && args?.includes("merge")) return fail("missing identity");
+        if (mode === "changed" && args?.includes("view")) return ok(JSON.stringify({ ...open, headRefOid: "new" }));
+        if (mode === "current" && args?.includes("merge-base")) return ok();
+        if (mode === "forge error" && args?.includes("all")) return fail("offline");
+      } });
+      expect(await manual(h)).toBe(mode === "current" ? 0 : 1);
+      expect(pushes(h)).toEqual([]);
+      expect(h.tirionRequests).toHaveLength(0);
+    });
   });
 });
