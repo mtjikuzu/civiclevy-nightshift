@@ -1031,6 +1031,8 @@ describe("crew integration", () => {
     expect(redactor.redactString("secret plainsecretvalue")).toBe("secret [REDACTED]");
     const commandcode = createCrewRedactor({ COMMANDCODE_API_KEY: "commandcodevalue" });
     expect(commandcode.redactString("key commandcodevalue")).toBe("key [REDACTED]");
+    const sonar = createCrewRedactor({ SONARQUBE_TOKEN: "mcpvalue", SONAR_TOKEN: "scannervalue" });
+    expect(sonar.redactString("mcpvalue scannervalue")).toBe("[REDACTED] [REDACTED]");
   });
 });
 
