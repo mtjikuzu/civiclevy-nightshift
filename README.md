@@ -79,6 +79,10 @@ Run these commands from the same Night Shift checkout as the night crew so both 
 - **Tirion** writes the code and tests in the product worktree (`night/<item>` branch), supervised by Omega's CLI subagent runner.
 - **Omega** (`@future-agi/omega-core`) orchestrates the night, persists workflow progress, runs the Plan and Report agents with a per-run spend budget and supervises the Tirion process.
 - **DeepSeek** models (default `deepseek-v4-flash`, base URL `https://api.deepseek.com`) back the Omega agents through `chatCompletionsModel`.
+- **Tirion's models:** build, plan, ask and utility roles run on DeepSeek V4.1 Flash through **Command Code** (`deepseek/deepseek-v4.1-flash`) since 20 December 2026; earlier nights used DeepSeek Flash through the DeepSeek API and, from 19 to 20 December, through Openference. Tirion's orchestrate role is configured for DeepSeek V4 Pro. Tirion reads SonarQube Cloud findings through a read-only MCP connection.
+- **Firstmate**, an agent orchestrator running on Claude Code (Anthropic Claude), wrote the first version of this crew, schedules and watches the nights, reviews and merges pull requests, and drives daytime Tirion builds outside the crew.
+- Tirion also wrote some crew fixes, such as the fixes from the second unattended trial.
+- **Codex** workers (OpenAI `gpt-6.3-astra`), dispatched and reviewed by Firstmate, wrote later crew changes, including the crash-recoverable Omega workflow, parallel-build coordination, and the Command Code and SonarQube wiring.
 
 ## Tests and CI
 
