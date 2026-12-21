@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>CivicLevy night report — 2026-12-20</title>
+<style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;line-height:1.5}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.3rem .6rem}</style>
+</head><body>
+<h1>CivicLevy night report — 2026-12-20</h1>
+<p><em>Deterministic report generated from the saved night log; review the sections and pull requests below.</em></p>
+<h2>What went wrong first</h2>
+<p>build E5c failed: hs`, `shell`, `tty`, `workdir`, `yield_time_ms`
+tirion: incomplete after 13m 31s, 228 tool calls, 115 failed, 18 files, DeepSeek-V4.1-Flash-1214, 15,750,529 input and 129,075 output tokens, $0.33, session sess_8d5f260efd0e4c3a
+warning: stopped early because the tool calls stopped making progress. A tool kept failing: invalid tool arguments: unknown field `shell_write_paths` (did you mean `sandbox_write_paths`?), expected one of `allow_literal_redaction_marker`, `command`, `descript [truncated], review the last result, then continue it in the session with `tirion --resume sess_8d5f260efd0e4c3a`</p>
+<h2>Items shipped</h2>
+<ul>
+<li>E5a: <a href="https://github.com/mtjikuzu/civiclevy/pull/87">https://github.com/mtjikuzu/civiclevy/pull/87</a> — tests: 966 — cost: $1.2084 — time: 7236s — SonarQube: OK</li>
+<li>E5b: <a href="https://github.com/mtjikuzu/civiclevy/pull/88">https://github.com/mtjikuzu/civiclevy/pull/88</a> — tests: 991 — cost: $1.0670 — time: 5993s — SonarQube: OK</li>
+<li>E5d: <a href="https://github.com/mtjikuzu/civiclevy/pull/89">https://github.com/mtjikuzu/civiclevy/pull/89</a> — tests: 1007 — cost: $0.4101 — time: 2054s — SonarQube: OK</li>
+<li>E6a: <a href="https://github.com/mtjikuzu/civiclevy/pull/90">https://github.com/mtjikuzu/civiclevy/pull/90</a> — tests: 1017 — cost: $1.2901 — time: 6511s — SonarQube: OK</li>
+<li>E6b: <a href="https://github.com/mtjikuzu/civiclevy/pull/91">https://github.com/mtjikuzu/civiclevy/pull/91</a> — tests: 1028 — cost: $0.6574 — time: 3606s — SonarQube: OK</li>
+<li>E6c: <a href="https://github.com/mtjikuzu/civiclevy/pull/92">https://github.com/mtjikuzu/civiclevy/pull/92</a> — tests: 1038 — cost: $0.3084 — time: 1614s — SonarQube: OK</li>
+</ul>
+<h2>Post-ship checks</h2>
+<ul>
+<li>catch-up-fix E8a started</li>
+<li>catch-up-fix E8a succeeded</li>
+<li>catch-up E8a pushed (merge conflict)</li>
+<li>E5a fix round 1: ci_and_sonar &rarr; pushed — cost: $0.4284 — failing checks: SonarCloud Code Analysis: FAILURE</li>
+<li>E5a fix round 2: ci_and_sonar &rarr; pushed — cost: $0.1039 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E5b fix round 1: ci_and_sonar &rarr; pushed — cost: $0.3260 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E5b fix round 2: ci_and_sonar &rarr; no_changes — cost: $0.0972 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E6a fix round 1: ci_and_sonar &rarr; pushed — cost: $0.4471 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E6a fix round 2: ci_and_sonar &rarr; pushed — cost: $0.0764 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E6b fix round 1: ci_and_sonar &rarr; pushed — cost: $0.1485 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E6b fix round 2: ci_and_sonar &rarr; no_changes — cost: $0.0507 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E5a final gate: CI green; SonarQube OK; fix rounds 2</li>
+<li>E5b final gate: CI green; SonarQube OK; fix rounds 2</li>
+<li>E5d final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E6a final gate: CI green; SonarQube OK; fix rounds 2</li>
+<li>E6b final gate: CI green; SonarQube OK; fix rounds 2</li>
+<li>E6c final gate: CI green; SonarQube OK; fix rounds 0</li>
+</ul>
+<h2>Items rolled back</h2>
+<ul>
+<li>E5c: test.go, failed: invalid tool arguments: unknown variant `bash`, expected one of `gitbash`, `powershell`, `cmd` at `shell`
+tirion: incomplete after 17m 31s, 259 tool calls, 137 failed, 2 files, DeepSeek-V4.1-Flash-1214, 17,083,023 input and 182,859 output tokens, $0.41, session sess_8ccc6799420b5a8c
+warning: stopped early because the tool calls stopped making progress. A tool kept failing: invalid tool arguments: unknown variant `bash`, expected one of `gitbash`, `powershell`, `cmd` at `shell`, review the last result, then continue it in the session with `tirion --resume sess_8ccc6799420b5a8c`</li>
+</ul>
+<h2>Cost</h2>
+<table><thead><tr><th>Item</th><th>Cost (USD)</th></tr></thead><tbody>
+<tr><td>E5a</td><td>$1.2084</td></tr>
+<tr><td>E5b</td><td>$1.0670</td></tr>
+<tr><td>E5c</td><td>$0.7362</td></tr>
+<tr><td>E5d</td><td>$0.4101</td></tr>
+<tr><td>E6a</td><td>$1.2901</td></tr>
+<tr><td>E6b</td><td>$0.6574</td></tr>
+<tr><td>E6c</td><td>$0.3084</td></tr>
+<tr><td>E8a</td><td>$0.0079</td></tr>
+</tbody></table>
+<p>Total: $5.6860</p>
+<h2>Time</h2>
+<table><thead><tr><th>Item</th><th>Time (s)</th></tr></thead><tbody>
+<tr><td>E5a</td><td>7236</td></tr>
+<tr><td>E5b</td><td>5993</td></tr>
+<tr><td>E5c</td><td>1887</td></tr>
+<tr><td>E5d</td><td>2054</td></tr>
+<tr><td>E6a</td><td>6511</td></tr>
+<tr><td>E6b</td><td>3606</td></tr>
+<tr><td>E6c</td><td>1614</td></tr>
+<tr><td>E8a</td><td>461</td></tr>
+</tbody></table>
+<h2>Patrol findings</h2>
+<p>None.</p>
+<h2>Needs you</h2>
+<ul>
+<li>Item E5c failed verification; branch left unpushed (test.go, failed: invalid tool arguments: unknown variant `bash`, expected one of `gitbash`, `powershell`, `cmd` at `shell`
+tirion: incomplete after 17m 31s, 259 tool calls, 137 failed, 2 files, DeepSeek-V4.1-Flash-1214, 17,083,023 input and 182,859 output tokens, $0.41, session sess_8ccc6799420b5a8c
+warning: stopped early because the tool calls stopped making progress. A tool kept failing: invalid tool arguments: unknown variant `bash`, expected one of `gitbash`, `powershell`, `cmd` at `shell`, review the last result, then continue it in the session with `tirion --resume sess_8ccc6799420b5a8c`)</li>
+<li>Item E5c is blocked: test.go, failed: invalid tool arguments: unknown variant `bash`, expected one of `gitbash`, `powershell`, `cmd` at `shell`
+tirion: incomplete after 17m 31s, 259 tool calls, 137 failed, 2 files, DeepSeek-V4.1-Flash-1214, 17,083,023 input and 182,859 output tokens, $0.41, session sess_8ccc6799420b5a8c
+warning: stopped early because the tool calls stopped making progress. A tool kept failing: invalid tool arguments: unknown variant `bash`, expected one of `gitbash`, `powershell`, `cmd` at `shell`, review the last result, then continue it in the session with `tirion --resume sess_8ccc6799420b5a8c`</li>
+</ul>
+<p>Tests total: 6047 · events: 93 · heartbeats: 8</p>
+</body></html>

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>CivicLevy night report — 2026-12-18</title>
+<style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;line-height:1.5}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.3rem .6rem}</style>
+</head><body>
+<h1>CivicLevy night report — 2026-12-18</h1>
+<p><em>The overnight engineering run began with a verification failure, while a batch of changes shipped and no rollbacks, blockers, or patrol issues were reported.</em></p>
+<h2>What went wrong first</h2>
+<p>verify E0b failed</p>
+<h2>Items shipped</h2>
+<ul>
+<li>R14b: <a href="https://github.com/mtjikuzu/civiclevy/pull/38">https://github.com/mtjikuzu/civiclevy/pull/38</a> — tests: 471 — cost: $0.0949 — time: 617s — SonarQube: OK</li>
+<li>E0a: <a href="https://github.com/mtjikuzu/civiclevy/pull/39">https://github.com/mtjikuzu/civiclevy/pull/39</a> — tests: 485 — cost: $0.0328 — time: 484s — SonarQube: OK</li>
+<li>E0b: <a href="https://github.com/mtjikuzu/civiclevy/pull/40">https://github.com/mtjikuzu/civiclevy/pull/40</a> — tests: 494 — cost: $0.1989 — time: 1727s — SonarQube: OK</li>
+<li>E1a: <a href="https://github.com/mtjikuzu/civiclevy/pull/41">https://github.com/mtjikuzu/civiclevy/pull/41</a> — tests: 507 — cost: $0.0470 — time: 466s — SonarQube: OK</li>
+<li>E1b: <a href="https://github.com/mtjikuzu/civiclevy/pull/42">https://github.com/mtjikuzu/civiclevy/pull/42</a> — tests: 532 — cost: $0.0812 — time: 652s — SonarQube: OK</li>
+<li>E1c: <a href="https://github.com/mtjikuzu/civiclevy/pull/43">https://github.com/mtjikuzu/civiclevy/pull/43</a> — tests: 556 — cost: $0.0881 — time: 657s — SonarQube: OK</li>
+<li>E2a: <a href="https://github.com/mtjikuzu/civiclevy/pull/44">https://github.com/mtjikuzu/civiclevy/pull/44</a> — tests: 562 — cost: $0.0941 — time: 662s — SonarQube: OK</li>
+<li>E2b: <a href="https://github.com/mtjikuzu/civiclevy/pull/45">https://github.com/mtjikuzu/civiclevy/pull/45</a> — tests: 575 — cost: $0.1459 — time: 933s — SonarQube: OK</li>
+<li>E2c: <a href="https://github.com/mtjikuzu/civiclevy/pull/46">https://github.com/mtjikuzu/civiclevy/pull/46</a> — tests: 584 — cost: $0.0747 — time: 641s — SonarQube: OK</li>
+<li>E2d: <a href="https://github.com/mtjikuzu/civiclevy/pull/47">https://github.com/mtjikuzu/civiclevy/pull/47</a> — tests: 593 — cost: $0.3814 — time: 2514s — SonarQube: OK</li>
+<li>E2e: <a href="https://github.com/mtjikuzu/civiclevy/pull/48">https://github.com/mtjikuzu/civiclevy/pull/48</a> — tests: 606 — cost: $0.7296 — time: 2891s — SonarQube: OK</li>
+<li>E2f: <a href="https://github.com/mtjikuzu/civiclevy/pull/49">https://github.com/mtjikuzu/civiclevy/pull/49</a> — tests: 610 — cost: $0.3449 — time: 1917s — SonarQube: OK</li>
+<li>E2g: <a href="https://github.com/mtjikuzu/civiclevy/pull/50">https://github.com/mtjikuzu/civiclevy/pull/50</a> — tests: 631 — cost: $0.1490 — time: 811s — SonarQube: OK</li>
+<li>E3a: <a href="https://github.com/mtjikuzu/civiclevy/pull/51">https://github.com/mtjikuzu/civiclevy/pull/51</a> — tests: 639 — cost: $0.3072 — time: 2342s — SonarQube: OK</li>
+<li>E3b: <a href="https://github.com/mtjikuzu/civiclevy/pull/52">https://github.com/mtjikuzu/civiclevy/pull/52</a> — tests: 664 — cost: $0.3346 — time: 1414s — SonarQube: OK</li>
+<li>E3c: <a href="https://github.com/mtjikuzu/civiclevy/pull/53">https://github.com/mtjikuzu/civiclevy/pull/53</a> — tests: 680 — cost: $0.2163 — time: 907s — SonarQube: OK</li>
+<li>E3d: <a href="https://github.com/mtjikuzu/civiclevy/pull/54">https://github.com/mtjikuzu/civiclevy/pull/54</a> — tests: 694 — cost: $0.3898 — time: 1044s — SonarQube: OK</li>
+<li>E4a: <a href="https://github.com/mtjikuzu/civiclevy/pull/55">https://github.com/mtjikuzu/civiclevy/pull/55</a> — tests: 702 — cost: $0.2770 — time: 1132s — SonarQube: OK</li>
+<li>E4b: <a href="https://github.com/mtjikuzu/civiclevy/pull/56">https://github.com/mtjikuzu/civiclevy/pull/56</a> — tests: 709 — cost: $0.1419 — time: 1019s — SonarQube: OK</li>
+<li>E4c: <a href="https://github.com/mtjikuzu/civiclevy/pull/57">https://github.com/mtjikuzu/civiclevy/pull/57</a> — tests: 716 — cost: $0.1342 — time: 931s — SonarQube: OK</li>
+<li>E4d: <a href="https://github.com/mtjikuzu/civiclevy/pull/58">https://github.com/mtjikuzu/civiclevy/pull/58</a> — tests: 727 — cost: $0.1448 — time: 1233s — SonarQube: OK</li>
+</ul>
+<h2>Post-ship checks</h2>
+<ul>
+<li>E0b fix round 1: ci_and_sonar &rarr; pushed — cost: $0.0547 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E0b fix round 2: ci_and_sonar &rarr; no_changes — cost: $0.0072 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E2d fix round 1: ci_and_sonar &rarr; pushed — cost: $0.1677 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E2d fix round 2: ci_and_sonar &rarr; no_changes — cost: $0.0252 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E2e fix round 1: ci_and_sonar &rarr; pushed — cost: $0.3786 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E2e fix round 2: ci_and_sonar &rarr; pushed — cost: $0.0562 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E2f fix round 1: ci_and_sonar &rarr; pushed — cost: $0.0564 — failing checks: SonarCloud Code Analysis: FAILURE</li>
+<li>E2f fix round 2: ci_and_sonar &rarr; no_changes — cost: $0.0329 — failing checks: build: FAILURE, SonarCloud Code Analysis: FAILURE</li>
+<li>E3a fix round 1: ci_checks &rarr; pushed — cost: $0.0696 — failing checks: build: FAILURE</li>
+<li>R14b final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E0a final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E0b final gate: CI green; SonarQube OK; fix rounds 2</li>
+<li>E1a final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E1b final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E1c final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E2a final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E2b final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E2c final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E2d final gate: CI green; SonarQube OK; fix rounds 2</li>
+<li>E2e final gate: CI green; SonarQube OK; fix rounds 2</li>
+<li>E2f final gate: CI green; SonarQube OK; fix rounds 2</li>
+<li>E2g final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E3a final gate: CI green; SonarQube OK; fix rounds 1</li>
+<li>E3b final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E3c final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E3d final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E4a final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E4b final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E4c final gate: CI green; SonarQube OK; fix rounds 0</li>
+<li>E4d final gate: CI green; SonarQube OK; fix rounds 0</li>
+</ul>
+<h2>Items rolled back</h2>
+<p>None.</p>
+<h2>Cost</h2>
+<table><thead><tr><th>Item</th><th>Cost (USD)</th></tr></thead><tbody>
+<tr><td>E0a</td><td>$0.0328</td></tr>
+<tr><td>E0b</td><td>$0.1989</td></tr>
+<tr><td>E1a</td><td>$0.0470</td></tr>
+<tr><td>E1b</td><td>$0.0812</td></tr>
+<tr><td>E1c</td><td>$0.0881</td></tr>
+<tr><td>E2a</td><td>$0.0941</td></tr>
+<tr><td>E2b</td><td>$0.1459</td></tr>
+<tr><td>E2c</td><td>$0.0747</td></tr>
+<tr><td>E2d</td><td>$0.3814</td></tr>
+<tr><td>E2e</td><td>$0.7296</td></tr>
+<tr><td>E2f</td><td>$0.3449</td></tr>
+<tr><td>E2g</td><td>$0.1490</td></tr>
+<tr><td>E3a</td><td>$0.3072</td></tr>
+<tr><td>E3b</td><td>$0.3346</td></tr>
+<tr><td>E3c</td><td>$0.2163</td></tr>
+<tr><td>E3d</td><td>$0.3898</td></tr>
+<tr><td>E4a</td><td>$0.2770</td></tr>
+<tr><td>E4b</td><td>$0.1419</td></tr>
+<tr><td>E4c</td><td>$0.1342</td></tr>
+<tr><td>E4d</td><td>$0.1448</td></tr>
+<tr><td>R14b</td><td>$0.0949</td></tr>
+</tbody></table>
+<p>Total: $4.4086</p>
+<h2>Time</h2>
+<table><thead><tr><th>Item</th><th>Time (s)</th></tr></thead><tbody>
+<tr><td>E0a</td><td>484</td></tr>
+<tr><td>E0b</td><td>1727</td></tr>
+<tr><td>E1a</td><td>466</td></tr>
+<tr><td>E1b</td><td>652</td></tr>
+<tr><td>E1c</td><td>657</td></tr>
+<tr><td>E2a</td><td>662</td></tr>
+<tr><td>E2b</td><td>933</td></tr>
+<tr><td>E2c</td><td>641</td></tr>
+<tr><td>E2d</td><td>2514</td></tr>
+<tr><td>E2e</td><td>2891</td></tr>
+<tr><td>E2f</td><td>1917</td></tr>
+<tr><td>E2g</td><td>811</td></tr>
+<tr><td>E3a</td><td>2342</td></tr>
+<tr><td>E3b</td><td>1414</td></tr>
+<tr><td>E3c</td><td>907</td></tr>
+<tr><td>E3d</td><td>1044</td></tr>
+<tr><td>E4a</td><td>1132</td></tr>
+<tr><td>E4b</td><td>1019</td></tr>
+<tr><td>E4c</td><td>931</td></tr>
+<tr><td>E4d</td><td>1233</td></tr>
+<tr><td>R14b</td><td>617</td></tr>
+</tbody></table>
+<h2>Patrol findings</h2>
+<p>None.</p>
+<h2>Needs you</h2>
+<ul>
+<li>Review and merge R14b: https://github.com/mtjikuzu/civiclevy/pull/38</li>
+<li>Review and merge E0a: https://github.com/mtjikuzu/civiclevy/pull/39</li>
+<li>Review and merge E0b: https://github.com/mtjikuzu/civiclevy/pull/40</li>
+<li>Review and merge E1a: https://github.com/mtjikuzu/civiclevy/pull/41</li>
+<li>Review and merge E1b: https://github.com/mtjikuzu/civiclevy/pull/42</li>
+<li>Review and merge E1c: https://github.com/mtjikuzu/civiclevy/pull/43</li>
+<li>Review and merge E2a: https://github.com/mtjikuzu/civiclevy/pull/44</li>
+<li>Review and merge E2b: https://github.com/mtjikuzu/civiclevy/pull/45</li>
+<li>Review and merge E2c: https://github.com/mtjikuzu/civiclevy/pull/46</li>
+<li>Review and merge E2d: https://github.com/mtjikuzu/civiclevy/pull/47</li>
+<li>Review and merge E2e: https://github.com/mtjikuzu/civiclevy/pull/48</li>
+<li>Review and merge E2f: https://github.com/mtjikuzu/civiclevy/pull/49</li>
+<li>Review and merge E2g: https://github.com/mtjikuzu/civiclevy/pull/50</li>
+<li>Review and merge E3a: https://github.com/mtjikuzu/civiclevy/pull/51</li>
+<li>Review and merge E3b: https://github.com/mtjikuzu/civiclevy/pull/52</li>
+<li>Review and merge E3c: https://github.com/mtjikuzu/civiclevy/pull/53</li>
+<li>Review and merge E3d: https://github.com/mtjikuzu/civiclevy/pull/54</li>
+<li>Review and merge E4a: https://github.com/mtjikuzu/civiclevy/pull/55</li>
+<li>Review and merge E4b: https://github.com/mtjikuzu/civiclevy/pull/56</li>
+<li>Review and merge E4c: https://github.com/mtjikuzu/civiclevy/pull/57</li>
+<li>Review and merge E4d: https://github.com/mtjikuzu/civiclevy/pull/58</li>
+</ul>
+<p>Tests total: 12737 · events: 250 · heartbeats: 21</p>
+</body></html>

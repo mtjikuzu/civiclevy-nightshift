@@ -1,0 +1,3 @@
+2026-12-19T03:30:00+02:00 before: ActiveState=active MainPID=1536132 NRestarts=0 
+2026-12-19T03:30:00+02:00 plug-pull: SIGKILL to every process in nightshift-1219.service
+2026-12-19T03:32:30+02:00 after: ActiveState=active MainPID=1766853 NRestarts=1 
